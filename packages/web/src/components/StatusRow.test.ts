@@ -219,6 +219,31 @@ test("Gemini has a chip of its own, and a hidden provider draws none", () => {
   assert.equal(none.split('class="h-3 w-px shrink-0 bg-border"').length - 1, 0)
 })
 
+// Plans without a 5h window (five_hour: null) lead the chip with Weekly rather than letting a maxed
+// model-scoped cap (Fable at 100%) hijack the chip to 0% left while overall weekly still has room.
+test("with no 5h window, the Claude chip leads with Weekly instead of a maxed Fable cap", () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(["quota"], {
+    claude: {
+      status: "ok",
+      planType: "max",
+      windows: [
+        { key: "weekly", label: "Weekly", usedPercent: 63 },
+        { key: "weekly-fable", label: "Fable wk", usedPercent: 100, weeklySharePercent: 50 },
+      ],
+    },
+    codex: { status: "unavailable", windows: [] },
+  })
+  client.setQueryData(["authStatus"], { claude: "authed", codex: "signed-out", emails: {} })
+  client.setQueryData(["settingsGet"], { hiddenQuotaChips: [] })
+  store.board = null
+  store.connection = "open"
+  const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(StatusRow, null))))
+  assert.match(html, /aria-label="Claude quota: 37% remaining"/)
+  assert.match(html, /37%.*left/)
+  assert.doesNotMatch(html, /0%.*left/)
+})
+
 // IN AN EDITOR'S SIDEBAR the row draws neither the gear nor the ⌨ — VS Code's title row carries Settings
 // and, under its ⋯, Keyboard shortcuts — and is not drawn at all when nothing is left. The real-page run
 // found the ⌨ alone on a 36px row above the prompt box (scripts/e2e-sidebar.ts, 2026-10-01): an ntwine with

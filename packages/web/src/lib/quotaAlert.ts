@@ -1,4 +1,4 @@
-import { activeBandThread, agentParked, type AccountBackend, type AuthSnapshot, type QuotaSnapshot, type QuotaWindow, type ThreadView } from "@ntwine/shared"
+import { activeBandThread, agentParked, parseClaudeWireId, type AccountBackend, type AuthSnapshot, type QuotaSnapshot, type QuotaWindow, type ThreadView } from "@ntwine/shared"
 
 // THE LOW-QUOTA ALERT — the queue card that warns, BEFORE a usage limit pauses anything, that a
 // provider's subscription is nearly spent while threads on it are still working. The pause card
@@ -68,6 +68,23 @@ export function isQuotaAlertDismissed(alert: QuotaAlert, dismissed: readonly str
   })
 }
 
+// Model-scoped weekly caps (`weekly-fable`, `weekly-opus`, `weekly-sonnet`) only bind threads running
+// that model family — a maxed Fable cap does not pause running Opus or Sonnet threads.
+function scopedModelFamily(windowKey: string): string | undefined {
+  if (!windowKey.startsWith("weekly-")) return undefined
+  const slug = windowKey.slice("weekly-".length)
+  return slug.split("-")[0] || undefined
+}
+
+function threadModelFamily(model: string | undefined): string | undefined {
+  if (!model) return undefined
+  const trimmed = model.trim().toLowerCase()
+  if (!trimmed) return undefined
+  const wire = parseClaudeWireId(trimmed)
+  if (wire) return wire.alias
+  return trimmed.replace(/\[1m\]$/, "")
+}
+
 /** The alerts to show, one per provider at most, given the poll, the auth read and every thread on the
  *  page (all projects — quota is account-global, so a focused view still warns about the others). */
 export function quotaAlerts(
@@ -81,16 +98,22 @@ export function quotaAlerts(
   for (const backend of ["claude", "codex"] as const) {
     const q = quota[backend]
     if (q.status !== "ok" || auth?.[backend] === "signed-out") continue
+    const backendRunning = threads.filter((t) => activeBandThread(t) && !agentParked(t) && (t.backend ?? "claude") === backend)
+    if (backendRunning.length === 0) continue
     // A window whose reset has already passed is a stale reading: it has rolled over, whatever it says.
     const low = q.windows
       .filter((w) => !(w.resetsAt !== undefined && w.resetsAt <= nowSec))
-      .map((w) => ({ window: w, remaining: Math.max(0, Math.round(100 - w.usedPercent)) }))
-      .filter((w) => w.remaining <= QUOTA_ALERT_MAX_REMAINING)
+      .map((w) => {
+        const family = scopedModelFamily(w.key)
+        const running = family
+          ? backendRunning.filter((t) => threadModelFamily(t.model) === family).length
+          : backendRunning.length
+        return { window: w, remaining: Math.max(0, Math.round(100 - w.usedPercent)), running }
+      })
+      .filter((w) => w.remaining <= QUOTA_ALERT_MAX_REMAINING && w.running > 0)
     if (low.length === 0) continue
-    const running = threads.filter((t) => activeBandThread(t) && !agentParked(t) && (t.backend ?? "claude") === backend).length
-    if (running === 0) continue
     const tightest = low.reduce((a, b) => (b.remaining < a.remaining ? b : a))
-    alerts.push({ backend, window: tightest.window, remaining: tightest.remaining, running, key: quotaAlertKey(backend, tightest.window) })
+    alerts.push({ backend, window: tightest.window, remaining: tightest.remaining, running: tightest.running, key: quotaAlertKey(backend, tightest.window) })
   }
   return alerts
 }

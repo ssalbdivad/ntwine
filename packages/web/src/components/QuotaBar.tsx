@@ -430,15 +430,27 @@ function QuotaChip({
               // A second budget on the same account (Antigravity's Claude and GPT models) gets its name
               // over its own rows, so each row keeps the bare "5h" / "Weekly" the first budget reads in.
               const group = w.group && w.group !== quota!.windows[i - 1]?.group ? w.group : undefined
+              // A model-scoped weekly cap that draws from the overall weekly pool (e.g. Fable capped at
+              // 50% of weekly via `weekly_scoped_shares`) nests under Weekly with its share stated so it
+              // reads as a subset of that budget rather than a separate pool.
+              const share = typeof w.weeklySharePercent === "number" && w.weeklySharePercent > 0
+                ? Math.round(w.weeklySharePercent)
+                : undefined
+              const label = share !== undefined ? w.label.replace(/\s+wk$/i, "") : w.label
               return (
                 <Fragment key={w.key}>
                   {group && <li className="pt-1.5 text-muted-55">{group}</li>}
-                  <li className="flex items-center justify-between gap-3">
-                    <span className="text-muted-80">{w.label}</span>
-                    <span className="flex items-center gap-2 tabular-nums">
-                      <span className={toneText(left)}>{left}% left</span>
-                      {reset && <span className="text-muted-55">resets {reset}</span>}
-                    </span>
+                  <li className={share !== undefined ? "ml-0.5 border-l border-border pl-2" : undefined}>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-muted-80">{label}</span>
+                      <span className="flex items-center gap-2 tabular-nums">
+                        <span className={toneText(left)}>{left}% left</span>
+                        {reset && <span className="text-muted-55">resets {reset}</span>}
+                      </span>
+                    </div>
+                    {share !== undefined && (
+                      <div className="text-[10px] leading-snug text-muted-55">Up to {share}% of weekly</div>
+                    )}
                   </li>
                 </Fragment>
               )
@@ -507,14 +519,17 @@ function clampPct(n: number): number {
 // zone, where the tone drops the calm neutral for the amber alarm.
 const HEALTHY_MIN = 25
 
-// Which window's number leads the chip: ALWAYS the 5-hour one — the immediate runway, the number that
-// matters day-to-day. The chip is a FIXED-MEANING readout, not a "whichever limit is tightest" indicator:
-// it used to swap to the weekly / Opus wall once anything dropped into the warn zone, which made the same
-// glyph mean different things at different times — you had to open the popover just to learn which window
-// the number described. The other windows are still in that popover, one click away. The tightest-window
-// fallback survives only for a provider that reports no 5h window at all.
+// Which window's number leads the chip: the 5-hour window first, then the all-models weekly window
+// (for plans with no 5h cap, e.g. Max/Ultra where five_hour is null). The chip is a FIXED-MEANING
+// readout, not a "whichever limit is tightest" indicator: a maxed model-scoped cap like Fable must
+// never hijack the chip to 0% left while the overall weekly pool still has room. The tightest-window
+// fallback survives only for a provider that reports neither 5h nor weekly.
 function pickHeadline(windows: QuotaWindow[]): QuotaWindow {
-  return windows.find((w) => w.key === "5h") ?? windows.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a))
+  return (
+    windows.find((w) => w.key === "5h")
+    ?? windows.find((w) => w.key === "weekly")
+    ?? windows.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a))
+  )
 }
 
 // Severity by REMAINING: healthy (neutral light gray — no alarm), low (amber), critical (red). Color is

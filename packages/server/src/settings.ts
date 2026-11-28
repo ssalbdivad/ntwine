@@ -91,8 +91,6 @@ export const defaultSettings = (): Settings => ({
   removeIdleWorktreesDays: 7,
   // Never — see the schema.
   deleteDoneThreadsUntouchedDays: 0,
-  // Off — it moves work onto Fable; see the schema and backend/fable-fallback.ts.
-  fableFallback: false,
   // Every quota chip with a reading shows; the human hides one from its popover (QuotaBar.tsx). An empty
   // list rather than an absent key, for the same reason as deleteDoneThreadsUntouchedDays.
   hiddenQuotaChips: [],

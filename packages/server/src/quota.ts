@@ -65,14 +65,13 @@ async function fixture(name: string): Promise<QuotaSnapshot | undefined> {
           ...geminiOk.windows.slice(1),
         ] },
       }
-    case "fable-fallback":
-      // The base 5h window nearly out while Fable's own weekly has room — the state the `fableFallback`
-      // setting acts on (backend/fable-fallback.ts).
+    case "fable-capped":
+      // No 5h window; overall weekly still has room while Fable's shared 50% weekly cap is spent —
+      // the chip must lead with Weekly (37% left), not Fable (0% left).
       return {
         claude: { ...claudeOk, windows: [
-          { key: "5h", label: "5h", usedPercent: 94, resetsAt: now + 50 * 60 },
-          { key: "weekly", label: "Weekly", usedPercent: 71, resetsAt: now + 2 * 24 * hour },
-          { key: "weekly-fable", label: "Fable wk", usedPercent: 22, resetsAt: now + 4 * 24 * hour },
+          { key: "weekly", label: "Weekly", usedPercent: 63, resetsAt: now + 3 * 24 * hour },
+          { key: "weekly-fable", label: "Fable wk", usedPercent: 100, resetsAt: now + 3 * 24 * hour, weeklySharePercent: 50 },
         ] },
         codex: codexOk,
       }
@@ -104,8 +103,8 @@ async function fixture(name: string): Promise<QuotaSnapshot | undefined> {
 // and a recheck of Claude must not start a `codex app-server`. A bare `true` is Claude's, which is all
 // it meant before Codex's reader had a window worth skipping.
 //
-// `gemini: false` leaves Gemini out: the server's own readers (the limit waker, the Fable fallback) act
-// on Claude and Codex only, and have no reason to start an `agy`.
+// `gemini: false` leaves Gemini out: the server's own reader (the limit waker) acts
+// on Claude and Codex only, and has no reason to start an `agy`.
 type ReadQuotaOptions = { claudeBin?: string; codexBin?: string; force?: boolean | QuotaProvider; gemini?: boolean }
 export async function readQuota(opts: ReadQuotaOptions = {}): Promise<QuotaSnapshot> {
   // The fixture seam is a DEV/QA affordance only — never honor it in a production build, so an env var

@@ -117,7 +117,7 @@ Here's what ntwine has added so far:
 - **Keyboard first.** Single-key shortcuts for the queue, listed under `?`, and every one is rebindable.
 - **Slash commands.** Claude Code's own, plus prompts of yours that work on every agent.
 - **Files and pictures.** A reader that follows a file as it's saved, and a viewer that zooms, pans and pages through an agent's screenshots.
-- **Usage.** A quota chip that warns you before your plan runs out, and an optional Fable fallback for new Claude threads.
+- **Usage.** A quota chip that warns you before your plan runs out.
 - **Housekeeping.** Thread info (tokens, turns, cost), deleting done threads you haven't touched in a while, and keeping the machine awake while an agent works.
 - **All projects** at `/`. Every project's threads down the left in one list, by what they need, and every waiting card beside them. A dock of project squares heads the list: click one for that project's board, shift-click several to see just those.
 - **[ntwine.app/docs](https://ntwine.app/docs)**, the full docs, with one page per feature.

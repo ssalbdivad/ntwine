@@ -21,6 +21,7 @@ import "./styles.css"
 //   ?state=longemail  — an account address past the popover's width, to check the truncation
 //   ?state=gemini     — Claude and Gemini reporting, Codex not (the maintainer's machine)
 //   ?state=three      — all three providers reporting
+//   ?state=fable      — no 5h window; Weekly has headroom while Fable's shared 50% cap is spent
 //   ?hidden=codex,…   — the stored `hiddenQuotaChips`; the popover's Show checklist writes it back here
 //   ?width=272                     — the column's width. 489 is the column at a 1440px viewport; 272 is
 //                                    its floor in the tablet band.
@@ -47,7 +48,20 @@ const geminiWindows = [
 ]
 
 const quota =
-  state === "gemini"
+  state === "fable"
+    ? {
+        claude: {
+          status: "ok",
+          planType: "max",
+          windows: [
+            { key: "weekly", label: "Weekly", usedPercent: 63, resetsAt: nowSeconds + 3 * 86400 },
+            { key: "weekly-fable", label: "Fable wk", usedPercent: 100, resetsAt: nowSeconds + 3 * 86400, weeklySharePercent: 50 },
+          ],
+        },
+        codex: { status: "unavailable", windows: [] },
+        gemini: { status: "ok", windows: geminiWindows },
+      }
+    : state === "gemini"
     ? {
         claude: { status: "ok", planType: "max", windows: windows(4, 38) },
         codex: { status: "unavailable", windows: [] },

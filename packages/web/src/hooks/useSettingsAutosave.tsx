@@ -26,7 +26,7 @@ export const SETTINGS_WRITE_KEY = ["settingsSet"] as const
  * The cache keeps one `settingsGet` entry per project (lib/queryKeyScope.ts folds the page's project
  * into every hash but the machine-wide keys'), and that is right for the query as a whole: most of
  * `Settings` is a project's own, so it cannot join MACHINE_WIDE. But `notifications`, `localFileOpener`,
- * `fableFallback` and the rest of MACHINE_SETTING_KEYS are one value for the machine, and a reader that
+ * `hiddenQuotaChips` and the rest of MACHINE_SETTING_KEYS are one value for the machine, and a reader that
  * is still bound to another project's entry has to see the new one too: a hook in the layout, which a
  * project switch on the one page does not re-render, stays on the entry it was cold-loaded under (the
  * opt-in project rail read one that way and missed a flip until a reload, 2026-09-28).

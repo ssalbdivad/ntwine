@@ -168,8 +168,8 @@ function toWindow(raw: unknown, key: string, label: string): QuotaWindow | undef
 
 // Map one modern `limits[]` entry: { kind, group, percent, resets_at, scope: { model: { display_name } } }.
 // A scoped weekly ("weekly_scoped" with a model name — e.g. the Fable weekly cap on a Fable plan) keeps
-// its model identity so the chip's tightest-window pick can name the cap that actually binds.
-function windowFromLimit(raw: unknown): QuotaWindow | undefined {
+// its model identity so the popover and limit alerts can distinguish it from the all-models weekly pool.
+function windowFromLimit(raw: unknown, weeklySharePercent?: number): QuotaWindow | undefined {
   if (!raw || typeof raw !== "object") return undefined
   const l = raw as Record<string, unknown>
   const percent = typeof l.percent === "number" && Number.isFinite(l.percent) ? l.percent : undefined
@@ -194,15 +194,21 @@ function windowFromLimit(raw: unknown): QuotaWindow | undefined {
     return undefined
   }
   const resetsAt = isoToUnix(l.resets_at ?? l.reset_at)
-  return { key, label, usedPercent: percent, ...(resetsAt === undefined ? {} : { resetsAt }) }
+  return {
+    key,
+    label,
+    usedPercent: percent,
+    ...(resetsAt === undefined ? {} : { resetsAt }),
+    ...(weeklySharePercent === undefined ? {} : { weeklySharePercent }),
+  }
 }
 
 // Parse the endpoint's JSON body → a ProviderQuota. Total: never throws. Exported for a fixture test.
 // The modern body carries the authoritative windows in `limits[]` (session + weekly entries, scoped
-// weeklies naming their model); older bodies used top-level five_hour / seven_day / seven_day_<model>
-// objects. Read `limits[]` first and fill any window the legacy keys still uniquely describe — the
-// model-scoped weekly caps matter because they are frequently the BINDING limit, and omitting one
-// would let the chip show a rosy general weekly % while the user is actually near that wall.
+// weeklies naming their model) and `weekly_scoped_shares[]` naming how much of the overall weekly
+// budget each scoped cap may spend (e.g. Fable capped at 50% of the weekly pool); older bodies used
+// top-level five_hour / seven_day / seven_day_<model> objects. Read `limits[]` first and fill any
+// window the legacy keys still uniquely describe.
 export function parseClaudeUsage(body: unknown, planType?: string): ProviderQuota {
   if (!body || typeof body !== "object") return { status: "unavailable", windows: [], detail: "Malformed usage response" }
   const b = body as Record<string, unknown>
@@ -214,7 +220,22 @@ export function parseClaudeUsage(body: unknown, planType?: string): ProviderQuot
       windows.push(w)
     }
   }
-  if (Array.isArray(b.limits)) for (const entry of b.limits) add(windowFromLimit(entry))
+  const shareByIndex = new Map<number, number>()
+  if (Array.isArray(b.weekly_scoped_shares)) {
+    for (const entry of b.weekly_scoped_shares) {
+      if (!entry || typeof entry !== "object") continue
+      const s = entry as Record<string, unknown>
+      if (
+        typeof s.limit_index === "number" && Number.isInteger(s.limit_index)
+        && typeof s.allowance_percent_of_weekly === "number" && Number.isFinite(s.allowance_percent_of_weekly) && s.allowance_percent_of_weekly > 0
+      ) {
+        shareByIndex.set(s.limit_index, s.allowance_percent_of_weekly)
+      }
+    }
+  }
+  if (Array.isArray(b.limits)) {
+    for (let i = 0; i < b.limits.length; i++) add(windowFromLimit(b.limits[i], shareByIndex.get(i)))
+  }
   add(toWindow(b.five_hour, "5h", "5h"))
   add(toWindow(b.seven_day, "weekly", "Weekly"))
   add(toWindow(b.seven_day_opus, "weekly-opus", "Opus wk"))
@@ -611,10 +632,10 @@ function parseResetLabel(label: string | undefined, now: number): number | undef
   // Claude Code and ntwine run on the same machine, so its explicit IANA suffix names the local timezone
   // already in effect here. Remove only that redundant suffix; never reinterpret it as UTC.
   const text = label.replace(/\s+\([^)]+\)\s*$/, "").trim()
-  // The live label shapes: "3pm", "Jul 23 at 3pm", "Jul 27 at 12:59am", optionally with a year.
-  // Date.parse cannot handle the "<Mon> <D> at <clock>" form (and resolves a year-less "<Mon> <D>" to
-  // 2001), so assemble these from local-time parts directly.
-  const parts = /^(?:([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?)?\s*(?:at\s+)?(?:(\d{1,2})(?::(\d{2}))?\s*(am|pm))?$/i.exec(text)
+  // The live label shapes: "3pm", "Jul 23 at 3pm", "Jul 27 at 12:59am", "Dec 1, 5pm", optionally with a year.
+  // Date.parse cannot handle the "<Mon> <D> at <clock>" or "<Mon> <D>, <clock>" forms (and resolves a
+  // year-less "<Mon> <D>" to 2001), so assemble these from local-time parts directly.
+  const parts = /^(?:([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?)?(?:,?\s+|\s*)(?:at\s+)?(?:(\d{1,2})(?::(\d{2}))?\s*(am|pm))?$/i.exec(text)
   const month = parts?.[1] ? MONTH_INDEX[parts[1].slice(0, 3).toLowerCase()] : undefined
   const hasClock = parts?.[6] !== undefined
   if (parts && (month !== undefined || hasClock) && (parts[1] === undefined || month !== undefined)) {

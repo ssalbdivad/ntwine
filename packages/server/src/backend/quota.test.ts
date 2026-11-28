@@ -375,6 +375,23 @@ test("claude: modern limits[] body (live 2026-07 shape) — session + model-scop
   assert.equal(q.windows[1]?.resetsAt, Math.round(Date.parse("2026-07-27T08:00:00.417999+00:00") / 1000))
 })
 
+test("claude: shared weekly Fable cap (live 2026-11 shape) — five_hour null + weekly_scoped_shares", () => {
+  const q = parseClaudeUsage({
+    five_hour: null,
+    seven_day: { utilization: 13.0, resets_at: "2026-12-01T21:59:59.780845+00:00" },
+    limits: [
+      { kind: "weekly_all", group: "weekly", percent: 13, severity: "normal", resets_at: "2026-12-01T21:59:59.780845+00:00", scope: null, is_active: true },
+      { kind: "weekly_scoped", group: "weekly", percent: 0, severity: "normal", resets_at: "2026-12-01T22:00:00+00:00", scope: { model: { id: null, display_name: "Fable" }, surface: null }, is_active: false },
+    ],
+    weekly_scoped_shares: [{ limit_index: 1, used_percent_of_weekly: 0, allowance_percent_of_weekly: 50 }],
+  })
+  assert.equal(q.status, "ok")
+  assert.deepEqual(q.windows, [
+    { key: "weekly", label: "Weekly", usedPercent: 13, resetsAt: Math.round(Date.parse("2026-12-01T21:59:59.780845+00:00") / 1000) },
+    { key: "weekly-fable", label: "Fable wk", usedPercent: 0, resetsAt: Math.round(Date.parse("2026-12-01T22:00:00+00:00") / 1000), weeklySharePercent: 50 },
+  ])
+})
+
 test("claude: legacy body with snake resets_at still parses; limits[] wins on key collisions", () => {
   const q = parseClaudeUsage({
     five_hour: { utilization: 12, resets_at: "2026-07-24T03:00:00Z" },
@@ -450,6 +467,24 @@ test("claude CLI usage: parses the live '<Mon> <D> at <clock> (<tz>)' reset labe
   assert.deepEqual(q.windows.map((w) => [w.key, w.usedPercent]), [["5h", 17], ["weekly-fable", 45]])
   assert.equal(q.windows[0]?.resetsAt, Math.round(new Date("2026-07-23T15:00:00").getTime() / 1000))
   assert.equal(q.windows[1]?.resetsAt, Math.round(new Date("2026-07-27T00:59:00").getTime() / 1000))
+})
+
+test("claude CLI usage: parses comma-separated '<Mon> <D>, <clock> (<tz>)' reset labels (live 2026-11 shape)", () => {
+  const now = new Date("2026-11-28T14:49:00").getTime()
+  const q = parseClaudeUsageOutput(
+    [
+      "You are currently using your subscription to power your Claude Code usage",
+      "",
+      "Current week (all models): 13% used · resets Dec 1, 5pm (America/New_York)",
+      "Current week (Fable): 0% used · resets Dec 1, 5pm (America/New_York)",
+    ].join("\n"),
+    now,
+  )
+  assert.equal(q.status, "ok")
+  assert.deepEqual(q.windows.map((w) => [w.key, w.usedPercent]), [["weekly", 13], ["weekly-fable", 0]])
+  const expected = Math.round(new Date("2026-12-01T17:00:00").getTime() / 1000)
+  assert.equal(q.windows[0]?.resetsAt, expected)
+  assert.equal(q.windows[1]?.resetsAt, expected)
 })
 
 test("claude CLI usage: a year-less date label crossing New Year resolves forward", () => {
