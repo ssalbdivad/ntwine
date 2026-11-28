@@ -1367,6 +1367,16 @@ function createContextUnchecked(opts: ContextOptions, resources: PartialContextR
     commandWatches,
     terminals: () => terminalRunner.terminals(),
     terminalScreen: (id) => terminalRunner.screenTail(id, 16_000),
+    ...(opts.peers ? {
+      remoteHandoffs: {
+        peers: () => opts.peers!.state().peers,
+        poll: async (spinoff) => {
+          const update = await opts.peers!.pollHandoffStatus(appContext, spinoff)
+          if (update) opts.peers!.applyRemoteHandoffUpdate(appContext, spinoff, update)
+        },
+        push: (peerId, payload) => opts.peers!.pushHandoffUpdate(peerId, payload),
+      },
+    } : {}),
     threadHandle: (slug) => { const named = threadNamer.threads().find((t) => t.slug === slug); return named ? handleOf(named) : undefined },
     // Second wake source: every thread a subscription window cut off mid-turn gets its own "continue"
     // once that window rolls, over this same delivery path. The quota reader supplies the fallback

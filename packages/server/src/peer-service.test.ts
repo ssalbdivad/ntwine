@@ -5,10 +5,11 @@ import { tmpdir } from "node:os"
 import { createServer, type AddressInfo } from "node:net"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
-import { moveLogOf } from "@ntwine/shared"
+import { moveLogOf, parseHandoffOrigin } from "@ntwine/shared"
 import type { RequestOrigin } from "./audit.ts"
 import type { AppContext } from "./context.ts"
 import { openNtwineDatabase } from "./ntwine-db.ts"
+import { HOME_WORKSPACE_ID } from "./home-workspace.ts"
 import Database from "./sqlite.ts"
 import { createPeerService, PEER_ROUTE_PREFIX, remoteIdentity, type PeerService } from "./peer-service.ts"
 import { ENVELOPE_MAGIC, frameMessage, generatePeerKey, openRequest, sealRequest, unframeMessage, type PeerKeyPair } from "./peer-crypto.ts"
@@ -587,5 +588,164 @@ describe("moving an Antigravity thread and gating non-Claude resting checks thro
     mac.storage.setAgentSession("codex-busy", "019f4e0a-42cb-7891-9cbf-325e93ae587c")
     mac.state.codexBusy = true
     assert.equal((await macPeers.preview(mac.ctx, "codex-busy", desktopId)).refusal, "Wait for the thread to come to rest")
+  })
+})
+
+describe("scoped remote handoffs (Remote Spinoff) and peer-change notifications", () => {
+  function side(name: string, opts: { withHome?: boolean; failRequestedModel?: boolean; hasRepo?: boolean } = {}) {
+    const home = join(root, `handoff-${name}`)
+    const dir = opts.hasRepo === false ? join(home, "home-ws") : repoProject(`handoff-${name}`)
+    mkdirSync(dir, { recursive: true })
+    const stateDir = join(home, "state")
+    mkdirSync(stateDir, { recursive: true })
+    const db = openNtwineDatabase({ path: join(home, "ui.db") })
+    after(() => db.db.close())
+    const projectId = opts.withHome ? HOME_WORKSPACE_ID : `proj-${name}`
+    const storage = createStorage(db.db, projectId)
+    let seq = 0
+    const dispatched: { prompt: string; model?: string; backend?: string }[] = []
+    const teleMap = new Map<string, { turn: "idle" | "in-flight"; lastAssistant?: string; lastUserAt?: string; lastToolCallAt?: string; pendingAsk?: boolean; pendingQuestion?: boolean; subAgents: []; bgShells: [] }>()
+    const ctx: AppContext = {
+      project: { id: projectId, name: opts.withHome ? "Home" : "app", dir, workDir: dir, stateDir, ...(opts.withHome ? { home: true } : {}) },
+      storage,
+      tailer: { get: (slug: string) => teleMap.get(slug), nudge: () => {} },
+      board: { rebuild: async () => {}, refresh: () => {} },
+      transcriptChange: { emit: () => {} },
+      dispatcher: {
+        dispatch: async (req: { prompt: string; model?: string }, extra?: { backend?: string }) => {
+          if (opts.failRequestedModel && req.model) throw new Error("model not available on destination")
+          dispatched.push({ prompt: req.prompt, model: req.model, backend: extra?.backend })
+          const slug = `remote-child-${++seq}`
+          storage.upsertSession({
+            slug, session_id: `sid-${slug}`, thread_name: `ntwine-${slug}`,
+            spawned_at: new Date().toISOString(), last_read_at: null, unread: 0, exited: 0, archived: 0,
+            rested_at: null, title_auto: 1, title: "Verify Mac setup", state: "open", meta: null, seen_at: null, transcript_id: null,
+          })
+          teleMap.set(slug, { turn: "in-flight", subAgents: [], bgShells: [] })
+          return { slug, sessionId: `sid-${slug}` }
+        },
+      },
+    } as never
+    return { name, home, dir, stateDir, storage, ctx, dispatched, teleMap, key: loadOrCreatePeerKey(home), url: `http://handoff-${name}.test` }
+  }
+
+  const desktop = side("desktop")
+  const mac = side("mac", { failRequestedModel: true })
+  const macHomeOnly = side("mac-home", { withHome: true, hasRepo: false })
+  let desktopChanges = 0
+  let macChanges = 0
+
+  const serve = (s: ReturnType<typeof side>, onPeersChanged: () => void, workspaceEntries: { id: string; name: string; path: string; home?: boolean }[]) => {
+    const created = createPeerService({
+      home: s.home, name: s.name, fetch: loopFetch, startListener: false, storePath: join(s.home, "peers.json"),
+      workspaces: () => workspaceEntries, openProject: async () => s.ctx, onPeersChanged,
+    })
+    services.set(s.url, created)
+    return created
+  }
+
+  const desktopPeers = serve(desktop, () => desktopChanges++, [{ id: desktop.ctx.project.id, name: "app", path: desktop.dir }])
+  const macPeers = serve(mac, () => macChanges++, [{ id: mac.ctx.project.id, name: "app", path: mac.dir }])
+  const macHomePeers = serve(macHomeOnly, () => {}, [{ id: macHomeOnly.ctx.project.id, name: "Home", path: macHomeOnly.dir, home: true }])
+
+  desktop.storage.upsertSession({
+    slug: "parent-thread", session_id: "sid-parent", thread_name: "ntwine-parent-thread",
+    spawned_at: "2026-11-28T10:00:00.000Z", last_read_at: null, unread: 0, exited: 0, archived: 0,
+    rested_at: "2026-11-28T10:05:00.000Z", title_auto: 0, title: "Setup sync", state: "open",
+    meta: JSON.stringify({ model: "claude-opus-4-6" }), seen_at: null, transcript_id: null,
+  })
+  desktop.storage.setBackend("parent-thread", "claude")
+
+  let macId = ""
+  let macHomeId = ""
+
+  it("fires onPeersChanged on pair, address update and unpair", async () => {
+    const { code } = macPeers.mintPairCode()
+    const paired = await desktopPeers.join(mac.url, code)
+    macId = paired.id
+    assert.ok(desktopChanges >= 1 && macChanges >= 1, "both sides notify listeners on pair")
+    const before = desktopChanges
+    desktopPeers.setAddress(macId, mac.url)
+    assert.equal(desktopChanges, before + 1)
+    // Also pair macHomeOnly so we can test Home fallback.
+    const { code: homeCode } = macHomePeers.mintPairCode()
+    macHomeId = (await desktopPeers.join(macHomeOnly.url, homeCode)).id
+    desktopPeers.setAddress(macHomeId, macHomeOnly.url)
+    macPeers.setAddress(desktop.ctx.project.id ? desktopPeers.state().self.id : "", desktop.url)
+  })
+
+  it("previews matching git project and falls back to Home when the repo is not cloned there", async () => {
+    const matched = await desktopPeers.previewHandoff(desktop.ctx, "parent-thread", macId)
+    assert.equal(matched.destination?.dir, mac.dir)
+    assert.equal(matched.destination?.home, undefined)
+
+    const fallback = await desktopPeers.previewHandoff(desktop.ctx, "parent-thread", macHomeId)
+    assert.equal(fallback.destination?.home, true)
+    assert.equal(fallback.destination?.dir, macHomeOnly.dir)
+  })
+
+  it("dispatches a focused remote spinoff, falls back to destination defaults, records spinoff & origin, and polls/pushes completion", async () => {
+    const res = await desktopPeers.handoff(desktop.ctx, {
+      slug: "parent-thread",
+      peerId: macId,
+      instructions: "Run macOS verification and report back.",
+      includeContext: false,
+      waitForCompletion: true,
+    })
+    assert.equal(res.slug, "remote-child-1")
+    assert.equal(res.waiting, true)
+    assert.equal(mac.dispatched.length, 1, "fell back to destination defaults when origin model failed")
+    assert.equal(mac.dispatched[0]!.model, undefined)
+    assert.match(mac.dispatched[0]!.prompt, /Run macOS verification and report back\./)
+
+    const childRow = mac.storage.getSession("remote-child-1")
+    const origin = parseHandoffOrigin(childRow?.handoff_origin)
+    assert.equal(origin?.handoffId, res.id)
+    assert.equal(origin?.parentSlug, "parent-thread")
+    assert.equal(origin?.peerName, "desktop")
+
+    const spinoffRow = desktop.storage.getSpinoff(res.id)
+    assert.equal(spinoffRow?.peer_id, macId)
+    assert.equal(spinoffRow?.remote_waiting, 1)
+    assert.equal(spinoffRow?.remote_state, "running")
+    // Must not appear in local child lookup map (spinoffsBySlug).
+    assert.equal(desktop.storage.spinoffsBySlug().get("remote-child-1"), undefined)
+
+    // Poll while child needs input on Mac.
+    mac.teleMap.set("remote-child-1", { turn: "idle", pendingAsk: true, subAgents: [], bgShells: [] })
+    const polledNeedsInput = await desktopPeers.pollHandoffStatus(desktop.ctx, spinoffRow!)
+    assert.equal(polledNeedsInput?.state, "needs_input")
+    desktopPeers.applyRemoteHandoffUpdate(desktop.ctx, spinoffRow!, polledNeedsInput!)
+    assert.equal(desktop.storage.getSpinoff(res.id)?.remote_state, "needs_input")
+    assert.equal(desktop.storage.getSpinoff(res.id)?.remote_waiting, 1)
+
+    // Child finishes with registered done; polling sees it, and Mac pushing update settles & wakes parent.
+    mac.storage.markThreadDone("remote-child-1", "- **Verified macOS LaunchAgent**; all checks green.", Date.now())
+    mac.teleMap.set("remote-child-1", { turn: "idle", subAgents: [], bgShells: [] })
+    const polledDone = await desktopPeers.pollHandoffStatus(desktop.ctx, spinoffRow!)
+    assert.equal(polledDone?.state, "done")
+    assert.match(polledDone?.summary ?? "", /Verified macOS LaunchAgent/)
+    const pushed = await macPeers.pushHandoffUpdate(origin!.peerId, {
+      handoffId: origin!.handoffId,
+      parentSlug: origin!.parentSlug,
+      identities: origin!.identities,
+      state: "done",
+      handle: "verify-mac-setup",
+      summary: "- **Verified macOS LaunchAgent**; all checks green.",
+    })
+    assert.equal(pushed, true)
+
+    const settled = desktop.storage.getSpinoff(res.id)
+    assert.equal(settled?.remote_state, "done")
+    assert.equal(settled?.remote_waiting, 0)
+    assert.match(settled?.remote_summary ?? "", /Verified macOS LaunchAgent/)
+
+    const wakes = desktop.storage.scope.prepare<[], { fence_id: string; message: string; state: string }>(
+      "SELECT fence_id, message, state FROM wake_delivery WHERE project_id = @project_id AND fence_id LIKE 'remote-handoff:%'",
+    ).all()
+    assert.equal(wakes.length, 1)
+    assert.equal(wakes[0]!.state, "pending")
+    assert.match(wakes[0]!.message, /Remote handoff @verify-mac-setup on `mac` finished/)
+    assert.match(wakes[0]!.message, /Verified macOS LaunchAgent/)
   })
 })

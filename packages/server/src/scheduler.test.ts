@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ISSUE_WATCH_HUMAN_TRAILER, PR_WATCH_HUMAN_TRAILER, QUESTION_DEFAULT_AFTER_MS, QUESTION_DEFAULT_ENGAGED_GRACE_MS, wakeDeliveryToken, type QuotaSnapshot } from "@ntwine/shared"
 import { createStorage, type Storage, type SessionRow } from "./storage.ts"
-import { ANSWER_REOFFER_BACKOFF_MS, createScheduler, enqueueInterruptEndedWake, enqueueMoveArrivalWake, enqueueThreadMessageWake, parsePrRef, ghPrViewArgs, evalRollup, parseGithubReviewActivities, isBotGithubActor, MID_TURN_HOLD_MAX_MS, type GithubReviewActivity, type PrRef, type PrStatus } from "./scheduler.ts"
+import { ANSWER_REOFFER_BACKOFF_MS, createScheduler, enqueueInterruptEndedWake, enqueueMoveArrivalWake, enqueueRemoteHandoffWake, enqueueThreadMessageWake, parsePrRef, ghPrViewArgs, evalRollup, parseGithubReviewActivities, isBotGithubActor, MID_TURN_HOLD_MAX_MS, type GithubReviewActivity, type PrRef, type PrStatus } from "./scheduler.ts"
 import { createGithubReviewFetcher, type GithubReviewFetchResult } from "./github-review.ts"
 import { createWakeDeliveryStore, WAKE_QUIET_WINDOW_MS } from "./wake-store.ts"
 import type { Tailer, SessionTelemetry, FenceView, TurnState, BgShellView } from "./tailer.ts"
@@ -3395,5 +3395,51 @@ test("thread message: delivered into a busy turn, not held by the quiet window, 
   h.tele.set("m", { ...tele(undefined, "in-flight"), lastUserText: h.resumes[1].message })
   await s.tick()
   assert.equal(h.resumes.length, 2, "and each exactly once")
+  h.storage.close()
+})
+
+// Server-side `machine:` validation: a fence naming an unknown nickname (e.g. `Mac`) or written when no
+// machine is paired is bumped with the exact paired names instead of rendering a dead button.
+test("park integrity: rejects unknown or unpaired machine: names and accepts matched paired names", async () => {
+  const h = harness()
+  const rested = iso(h.clock.ms - 60_000)
+  h.storage.upsertSession(row("bad", { spawned_at: "2026-11-20T00:00:00.000Z" }))
+  h.storage.upsertSession(row("good", { spawned_at: "2026-11-20T00:00:00.000Z" }))
+  h.tele.set("bad", { ...tele(awaiting([{ kind: "machine", value: "Mac" }, { kind: "handoff", value: "Check LaunchAgent" }])), lastAssistantAt: rested })
+  h.tele.set("good", { ...tele(awaiting([{ kind: "machine", value: "SSALB-MBP.local" }, { kind: "handoff", value: "Check LaunchAgent" }])), lastAssistantAt: rested })
+  const s = h.make({
+    remoteHandoffs: {
+      peers: () => [{ name: "ssalb-mbp" }],
+      poll: async () => {},
+      push: async () => false,
+    },
+  })
+  await s.tick()
+  assert.deepEqual(h.resumes.map((r) => r.slug), ["bad"], "matched peer is honoured; mismatched nickname is bumped")
+  assert.match(h.resumes[0]!.message, /`machine: Mac`, which matches no paired machine/)
+  assert.match(h.resumes[0]!.message, /`ssalb-mbp`/)
+  assert.doesNotMatch(h.resumes[0]!.message, /You have NOTHING running right now/)
+  h.storage.close()
+})
+
+// A remote handoff wake is fact-bound like move-arrival: delivered once and never superseded by a later fence.
+test("remote handoff wake: delivered once to the parent thread", async () => {
+  const h = harness()
+  h.storage.upsertSession(row("parent"))
+  h.tele.set("parent", tele(awaiting([{ kind: "machine", value: "ssalb-mbp" }, { kind: "handoff", value: "Verify Mac" }])))
+  enqueueRemoteHandoffWake(h.storage, {
+    slug: "parent", sessionId: "sid-parent", handoffId: "hnd_abc", peerName: "ssalb-mbp",
+    remoteSlug: "verify-mac", remoteHandle: "verify-mac", state: "done", summary: "All green.",
+    nowMs: h.clock.ms,
+  })
+  const s = h.make()
+  await s.tick()
+  assert.equal(h.resumes.length, 1)
+  assert.match(h.resumes[0]!.message, /Remote handoff @verify-mac on `ssalb-mbp` finished/)
+  assert.match(h.resumes[0]!.message, /All green\./)
+  h.tele.set("parent", { ...tele(), lastUserText: h.resumes[0]!.message })
+  await s.tick()
+  assert.equal(h.resumes.length, 1, "delivered exactly once")
+  assert.equal(createWakeDeliveryStore(h.storage.scope).list()[0]?.state, "delivered")
   h.storage.close()
 })

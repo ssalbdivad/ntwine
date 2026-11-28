@@ -1,7 +1,7 @@
 import type { ServerEvent } from "@ntwine/shared"
 import type { QueryClient } from "@tanstack/react-query"
 import { store } from "../store.ts"
-import { BoardStream, refreshProjectList } from "./board-stream.ts"
+import { BoardStream, refreshPeers, refreshProjectList } from "./board-stream.ts"
 import { invalidateInteractionQueries } from "./interaction-cache.ts"
 import { ntwineRoute } from "@ntwine/shared"
 import { apiBase, projectSlug } from "../lib/base-path.ts"
@@ -28,6 +28,7 @@ const stream = new BoardStream(
     if (qc) void invalidateInteractionQueries(qc, event)
   },
   () => refreshProjectList(qc),
+  () => refreshPeers(qc),
 )
 
 // Server pushes full board snapshots (+ optional heartbeats). If we go quiet for
@@ -54,7 +55,10 @@ function connect() {
     store.connection = "open"
     // Same catch-up the socket does on a later live generation (api/socket.ts): the board comes back
     // as a keyframe, and a `projects-changed` published during the gap comes back as nothing.
-    if (++opens > 1) refreshProjectList(qc)
+    if (++opens > 1) {
+      refreshProjectList(qc)
+      refreshPeers(qc)
+    }
   }
 
   es.addEventListener("heartbeat", () => {

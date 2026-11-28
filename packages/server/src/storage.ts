@@ -319,6 +319,12 @@ export interface SessionRow {
   // Every move the thread has made, as MoveLogEntry[] JSON (@ntwine/shared): it travels with the row, so the
   // transcript on each machine can mark where the thread changed hands.
   move_log?: string | null
+  // REMOTE SPINOFF ORIGIN (thread-handoff.ts RemoteHandoffOrigin JSON): set on a focused child thread
+  // dispatched by a paired peer, so the destination knows where to push completion and draw "From <peer>".
+  handoff_origin?: string | null
+  // PEER NAMES ALREADY KNOWN TO THIS THREAD (JSON string[]): seeded at dispatch from `pairedMachines()`
+  // and updated when a one-time availability rider tells a live worker about newly paired machines.
+  peers_told?: string | null
   // The SCHEDULE this thread is a run of (ARCHITECTURE.md § Scheduled threads): set on the held row a schedule
   // materializes as its next run, and kept when that row starts — the dispatch upsert never writes it —
   // so every run carries its schedule for life. A row held by `schedules` is a schedule's pending next run:
@@ -613,6 +619,17 @@ export interface ThreadSpinoffRow {
    *  it started fresh on the context ntwine assembled (router.ts summarySpinoff) — or, on an older row,
    *  when the parent's worker briefed it. */
   forked: number
+  /** Non-null on a REMOTE SPINOFF (scoped cross-machine handoff): the child runs on `peer_id`. */
+  peer_id?: string | null
+  peer_name?: string | null
+  remote_project?: string | null
+  remote_handle?: string | null
+  remote_state?: string | null
+  remote_waiting?: number | null
+  remote_summary?: string | null
+  remote_settled_at?: number | null
+  remote_checked_at?: number | null
+  remote_error?: string | null
 }
 
 /** One row of `command_watch` — a shell command the SERVER re-runs on this thread's behalf until it
@@ -957,9 +974,35 @@ export interface Storage extends ScheduleStore {
   // A label is a stable slot: re-registering it updates the destination without moving the row.
   /** `childProjectId` names the project the child is to start in when that is not this one. */
   insertSpinoff(row: { id: string; parentSlug: string; instructions: string; createdAtMs: number; childProjectId?: string; forked?: boolean }): void
+  insertRemoteSpinoff(row: {
+    id: string
+    parentSlug: string
+    instructions: string
+    createdAtMs: number
+    childSlug: string
+    peerId: string
+    peerName: string
+    remoteProject?: string
+    remoteHandle?: string
+    waiting: boolean
+  }): void
   /** Stamp the dispatched child onto a PENDING spinoff. False when it is unknown or already spawned, so
    *  one request can never produce two threads. */
   completeSpinoff(id: string, childSlug: string, atMs: number): boolean
+  getSpinoff(id: string): ThreadSpinoffRow | undefined
+  listWaitingRemoteSpinoffs(slug?: string): ThreadSpinoffRow[]
+  updateRemoteSpinoff(
+    id: string,
+    patch: {
+      remoteState?: string
+      remoteHandle?: string | null
+      remoteWaiting?: boolean
+      remoteSummary?: string | null
+      remoteSettledAt?: number | null
+      remoteCheckedAt?: number | null
+      remoteError?: string | null
+    },
+  ): boolean
   /** Every spinoff, keyed by BOTH ends: a parent sees the ones it was asked for, a child the one it came
    *  from — including a child of THIS project whose parent is in another (its row is filed under the
    *  parent's project; `project_id` says which). */
@@ -967,6 +1010,8 @@ export interface Storage extends ScheduleStore {
   /** Every spinoff `parentSlug` (a thread of this project) was asked for, wherever its child started,
    *  oldest first — what the parent's chat draws its spinoff cards from (transcript.ts withSpinoffCards). */
   spinoffsOf(parentSlug: string): ThreadSpinoffRow[]
+  setHandoffOrigin(slug: string, origin: string | null): void
+  setPeersTold(slug: string, peers: readonly string[]): void
   upsertThreadLink(link: { id: string; slug: string; kind: "link" | "file"; label: string; target: string; createdAtMs: number }): ThreadLinkRow
   listThreadLinks(slug: string): ThreadLinkRow[]
   threadLinksBySlug(): Map<string, ThreadLinkRow[]>
@@ -1865,6 +1910,7 @@ export function ensureStorageSchema(db: Database): void {
     // 2026-11-12: a thread moved to another machine (plans/thread-handoff.md) — the stamp on the machine it
     // LEFT, which keeps a read-only stub, and on the one it ARRIVED at (thread-move.ts).
     "moved_to TEXT", "moved_from TEXT", "move_log TEXT",
+    "handoff_origin TEXT", "peers_told TEXT",
     // 2026-11-25: human explicit move-to-Ready override for the current rest (SessionRow.unparked_rested_at).
     "unparked_rested_at TEXT",
   ]) {
@@ -1945,6 +1991,17 @@ export function ensureStorageSchema(db: Database): void {
     ["thread_spinoff", "child_project_id TEXT"],
     // `thread_spinoff.forked` (2026-09-30): the child is a fork of the parent's session (ThreadSpinoffRow).
     ["thread_spinoff", "forked INTEGER NOT NULL DEFAULT 0"],
+    // Remote spinoff (scoped cross-machine handoff) columns: NULL/0 for every local spinoff.
+    ["thread_spinoff", "peer_id TEXT"],
+    ["thread_spinoff", "peer_name TEXT"],
+    ["thread_spinoff", "remote_project TEXT"],
+    ["thread_spinoff", "remote_handle TEXT"],
+    ["thread_spinoff", "remote_state TEXT"],
+    ["thread_spinoff", "remote_waiting INTEGER NOT NULL DEFAULT 0"],
+    ["thread_spinoff", "remote_summary TEXT"],
+    ["thread_spinoff", "remote_settled_at INTEGER"],
+    ["thread_spinoff", "remote_checked_at INTEGER"],
+    ["thread_spinoff", "remote_error TEXT"],
     // `thread_question.engaged_at` / `default_off` (2026-10-05): an unanswered question takes its
     // recommended option after a while at rest, held off while the human works on its card and turned
     // off by the countdown's ×.
@@ -2552,7 +2609,20 @@ export function createStorage(source: string | Database, projectId: string): Sto
     INSERT INTO thread_spinoff (project_id, id, parent_slug, source_id, excerpt, instructions, created_at, child_project_id, forked)
     VALUES (@project_id, @id, @parentSlug, '', '', @instructions, @createdAtMs, @childProjectId, @forked)
   `)
-  const SPINOFF_COLUMNS = "id, parent_slug, instructions, child_slug, created_at, spawned_at, project_id, child_project_id, forked"
+  const insertRemoteSpinoffStmt = scope.prepare(`
+    INSERT INTO thread_spinoff (
+      project_id, id, parent_slug, source_id, excerpt, instructions, child_slug, created_at, spawned_at,
+      child_project_id, forked, peer_id, peer_name, remote_project, remote_handle, remote_state, remote_waiting
+    )
+    VALUES (
+      @project_id, @id, @parentSlug, '', '', @instructions, @childSlug, @createdAtMs, @createdAtMs,
+      NULL, 0, @peerId, @peerName, @remoteProject, @remoteHandle, 'running', @remoteWaiting
+    )
+  `)
+  const SPINOFF_COLUMNS = [
+    "id, parent_slug, instructions, child_slug, created_at, spawned_at, project_id, child_project_id, forked",
+    "peer_id, peer_name, remote_project, remote_handle, remote_state, remote_waiting, remote_summary, remote_settled_at, remote_checked_at, remote_error",
+  ].join(", ")
   // A CROSS-PROJECT SPINOFF (2026-09-30) is one row with an end in each project, filed under the parent's.
   // So "this project's child end" is either a row of this project whose child stays here, or a row of
   // another project whose child was started here. A same-project row always writes NULL, never this id.
@@ -2560,11 +2630,20 @@ export function createStorage(source: string | Database, projectId: string): Sto
   const completeSpinoffStmt = scope.prepare(
     "UPDATE thread_spinoff SET child_slug = ?, spawned_at = ? WHERE project_id = @project_id AND id = ? AND child_slug IS NULL",
   )
+  const spinoffByIdStmt = scope.prepare<[string], ThreadSpinoffRow>(`SELECT ${SPINOFF_COLUMNS} FROM thread_spinoff WHERE project_id = @project_id AND id = ?`)
+  const waitingRemoteSpinoffsStmt = scope.prepare<[], ThreadSpinoffRow>(
+    `SELECT ${SPINOFF_COLUMNS} FROM thread_spinoff WHERE project_id = @project_id AND peer_id IS NOT NULL AND remote_waiting = 1 ORDER BY created_at, rowid`,
+  )
+  const waitingRemoteSpinoffsBySlugStmt = scope.prepare<[string], ThreadSpinoffRow>(
+    `SELECT ${SPINOFF_COLUMNS} FROM thread_spinoff WHERE project_id = @project_id AND parent_slug = ? AND peer_id IS NOT NULL AND remote_waiting = 1 ORDER BY created_at, rowid`,
+  )
+  const setHandoffOriginStmt = scope.prepare("UPDATE session SET handoff_origin = ? WHERE project_id = @project_id AND slug = ?")
+  const setPeersToldStmt = scope.prepare("UPDATE session SET peers_told = ? WHERE project_id = @project_id AND slug = ?")
   const spinoffsStmt = scope.prepare<[], ThreadSpinoffRow>(`SELECT ${SPINOFF_COLUMNS} FROM thread_spinoff WHERE project_id = @project_id OR child_project_id = @project_id ORDER BY created_at, rowid`)
   const spinoffsOfStmt = scope.prepare<[string], ThreadSpinoffRow>(`SELECT ${SPINOFF_COLUMNS} FROM thread_spinoff WHERE project_id = @project_id AND parent_slug = ? ORDER BY created_at, rowid`)
   const delSpinoffs = scope.prepare("DELETE FROM thread_spinoff WHERE project_id = @project_id AND parent_slug = ?")
   // The CHILD end of a forgotten thread's edges — see forgetOwnedRow.
-  const delChildSpinoffs = scope.prepare(`DELETE FROM thread_spinoff WHERE ${CHILD_HERE} AND child_slug = ?`)
+  const delChildSpinoffs = scope.prepare(`DELETE FROM thread_spinoff WHERE peer_id IS NULL AND ${CHILD_HERE} AND child_slug = ?`)
   const armCommandWatchStmt = scope.prepare<{
     id: string; slug: string; command: string; everyMs: number; createdAtMs: number; expiresAtMs: number
     runs: number; lastRunAt: number | null; lastOutcome: string | null; lastExit: number | null; lastOutput: string | null
@@ -3287,7 +3366,36 @@ export function createStorage(source: string | Database, projectId: string): Sto
     settlePrWatch: (id, settledAtMs) => settlePrWatchStmt.run(settledAtMs, id).changes === 1,
     setPrWatchCursor: (id, cursor) => prWatchCursorStmt.run(cursor, id).changes === 1,
     insertSpinoff: (row) => { insertSpinoffStmt.run({ id: row.id, parentSlug: row.parentSlug, instructions: row.instructions, createdAtMs: row.createdAtMs, childProjectId: row.childProjectId ?? null, forked: row.forked ? 1 : 0 }) },
+    insertRemoteSpinoff: (row) => {
+      insertRemoteSpinoffStmt.run({
+        id: row.id,
+        parentSlug: row.parentSlug,
+        instructions: row.instructions,
+        createdAtMs: row.createdAtMs,
+        childSlug: row.childSlug,
+        peerId: row.peerId,
+        peerName: row.peerName,
+        remoteProject: row.remoteProject ?? null,
+        remoteHandle: row.remoteHandle ?? null,
+        remoteWaiting: row.waiting ? 1 : 0,
+      })
+    },
     completeSpinoff: (id, childSlug, atMs) => completeSpinoffStmt.run(childSlug, atMs, id).changes === 1,
+    getSpinoff: (id) => spinoffByIdStmt.get(id),
+    listWaitingRemoteSpinoffs: (slug) => (slug ? waitingRemoteSpinoffsBySlugStmt.all(slug) : waitingRemoteSpinoffsStmt.all()),
+    updateRemoteSpinoff: (id, patch) => {
+      const sets: string[] = []
+      const params: Record<string, unknown> = { id }
+      if (patch.remoteState !== undefined) { sets.push("remote_state = @remoteState"); params.remoteState = patch.remoteState }
+      if (patch.remoteHandle !== undefined) { sets.push("remote_handle = @remoteHandle"); params.remoteHandle = patch.remoteHandle }
+      if (patch.remoteWaiting !== undefined) { sets.push("remote_waiting = @remoteWaiting"); params.remoteWaiting = patch.remoteWaiting ? 1 : 0 }
+      if (patch.remoteSummary !== undefined) { sets.push("remote_summary = @remoteSummary"); params.remoteSummary = patch.remoteSummary }
+      if (patch.remoteSettledAt !== undefined) { sets.push("remote_settled_at = @remoteSettledAt"); params.remoteSettledAt = patch.remoteSettledAt }
+      if (patch.remoteCheckedAt !== undefined) { sets.push("remote_checked_at = @remoteCheckedAt"); params.remoteCheckedAt = patch.remoteCheckedAt }
+      if (patch.remoteError !== undefined) { sets.push("remote_error = @remoteError"); params.remoteError = patch.remoteError }
+      if (sets.length === 0) return false
+      return scope.prepare(`UPDATE thread_spinoff SET ${sets.join(", ")} WHERE project_id = @project_id AND id = @id`).run(params).changes === 1
+    },
     spinoffsBySlug: () => {
       const bySlug = new Map<string, ThreadSpinoffRow[]>()
       const add = (slug: string, row: ThreadSpinoffRow) => {
@@ -3298,14 +3406,17 @@ export function createStorage(source: string | Database, projectId: string): Sto
       for (const row of spinoffsStmt.all()) {
         // Each end only where its thread is: a cross-project row lists its parent in the parent's project
         // and its child in the child's, never a slug of one project under the other's threads.
+        // A remote spinoff's child lives on a paired machine, so only its parent end belongs here.
         const parentHere = row.project_id === projectId
-        const childHere = (row.child_project_id ?? row.project_id) === projectId
+        const childHere = !row.peer_id && (row.child_project_id ?? row.project_id) === projectId
         if (parentHere) add(row.parent_slug, row)
         if (row.child_slug && childHere && !(parentHere && row.child_slug === row.parent_slug)) add(row.child_slug, row)
       }
       return bySlug
     },
     spinoffsOf: (parentSlug) => spinoffsOfStmt.all(parentSlug),
+    setHandoffOrigin: (slug, origin) => { setHandoffOriginStmt.run(origin, slug) },
+    setPeersTold: (slug, peers) => { setPeersToldStmt.run(JSON.stringify(peers), slug) },
     armCommandWatch: (watch) =>
       armCommandWatchStmt.get({
         id: watch.id,

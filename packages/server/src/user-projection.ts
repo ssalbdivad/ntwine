@@ -13,6 +13,7 @@ import {
   parseSpinoffRequest,
   splitWakeDeliveries,
   stripFollowUpRiders,
+  stripPeersAvailableNote,
   stripWakeDeliveryToken,
   stripWakeTimeHeader,
   stripWakeTrailer,
@@ -112,6 +113,7 @@ export function userDisplayText(text: string, first: boolean): string | undefine
     projected = subAgentDispatchDisplayText(projected) ?? projected
   }
   projected = stripMovedNote(projected)
+  projected = stripPeersAvailableNote(projected)
   projected = stripWakeDeliveryToken(projected)
   // The token comes off FIRST and the clock second, because that is the order they were appended in
   // (scheduler.withClock, then context's delivery token) and each is anchored to end-of-text.

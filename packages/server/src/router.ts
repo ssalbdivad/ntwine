@@ -296,6 +296,11 @@ import {
   PeerSetAddressInput,
   PeersState,
   PeerView,
+  peersAvailableNote,
+  ThreadHandoffInput,
+  ThreadHandoffPreview,
+  ThreadHandoffPreviewInput,
+  ThreadHandoffResult,
   ThreadMoveInput,
   ThreadMovePreview,
   ThreadMoveResult,
@@ -2026,7 +2031,23 @@ export function createRouter(ctx: AppContext) {
       // writes before it goes out withdraws it and takes the note back, since their words are the direction.
       const moveNote = untoldMoveNote(row?.moved_from) ?? takePendingMoveArrivalNote(ctx.storage.scope, input.slug)
       if (moveNote) markMoveNoteTold(ctx.storage.scope, input.slug)
-      const messageForWorker = [moveNote, input.message, reactNote, gapNote].filter((part) => part !== undefined).join("\n\n")
+      // Mid-thread pairing: warm Claude daemons, Codex, and ACP never re-read the dispatch contract, so a
+      // machine paired after this thread started rides the next follow-up once as a worker-only note.
+      let peersNote: string | undefined
+      const livePeers = pairedMachines()
+      if (row && livePeers && livePeers.peers.length > 0) {
+        let told: string[] = []
+        try {
+          const parsed = row.peers_told ? JSON.parse(row.peers_told) : []
+          if (Array.isArray(parsed)) told = parsed.filter((p): p is string => typeof p === "string")
+        } catch { /* treat as empty */ }
+        const toldSet = new Set(told)
+        if (livePeers.peers.some((p) => !toldSet.has(p))) {
+          peersNote = peersAvailableNote(livePeers.self, livePeers.peers)
+          ctx.storage.setPeersTold(input.slug, livePeers.peers)
+        }
+      }
+      const messageForWorker = [moveNote, peersNote, input.message, reactNote, gapNote].filter((part) => part !== undefined).join("\n\n")
       if (row) reopenArchivedThreadForFollowUp(ctx, row)
       // Un-park HERE, above the runtime branches, for the same reason the reopen is here: a broker
       // Claude row and an app-server Codex row both return from their own branch below, so anything
@@ -8094,6 +8115,32 @@ export function createRouter(ctx: AppContext) {
         return result
       },
     }),
+    // Scoped cross-machine handoff (Remote Spinoff): preview destination project (or Home), then dispatch.
+    threadRemoteSpinoffPreview: mutation({
+      input: ThreadHandoffPreviewInput,
+      output: ThreadHandoffPreview,
+      handler: async ({ input }) => peerService().previewHandoff(ctx, input.slug, input.peerId),
+    }),
+    threadRemoteSpinoff: mutation({
+      input: ThreadHandoffInput,
+      output: ThreadHandoffResult,
+      handler: async ({ input }) => {
+        const named = threadNamer().threads().find((t) => t.slug === input.slug)
+        const parentHandle = named ? handleOf(named) : undefined
+        const parentDigest = input.includeContext === false ? undefined : spinoffParentDigest(input.slug)
+        const result = await peerService().handoff(ctx, {
+          slug: input.slug,
+          peerId: input.peerId,
+          instructions: input.instructions,
+          includeContext: input.includeContext,
+          waitForCompletion: input.waitForCompletion,
+          ...(parentHandle ? { parentHandle } : {}),
+          ...(parentDigest ? { parentDigest } : {}),
+        })
+        ctx.board.refresh()
+        return result
+      },
+    }),
     // "Resume here" on a thread that moved away: the machine holding it hands it back. Not in
     // MOVED_THREAD_REFUSES, since the stub is exactly what it acts on.
     threadMoveRecall: mutation({
@@ -8155,7 +8202,7 @@ const MOVED_THREAD_REFUSES = [
   "setThreadRecurringPrompt", "setThreadHeartbeat", "watchDoneRef", "requestParkCheckIn", "answerQuestions",
   "dismissQuestions", "holdQuestionDefault", "renameThread", "killAgent", "subAgentSteer", "subAgentStop",
   "stopBackgroundOp", "interactionResolve", "interactionCancel", "terminalStart", "terminalRun",
-  "updateHeldPrompt", "startHeldThread", "setThreadDeadline",
+  "updateHeldPrompt", "startHeldThread", "setThreadDeadline", "threadRemoteSpinoff",
 ] as const
 
 /** The thread verbs only the human's own surfaces call (see the wrapper at the end of createRouter). */
@@ -8166,7 +8213,7 @@ const HUMAN_THREAD_ACTS = [
   "watchDoneRef", "requestParkCheckIn", "answerQuestions", "dismissQuestions", "holdQuestionDefault", "renameThread",
   "killAgent", "subAgentSteer", "subAgentStop", "stopBackgroundOp", "interactionResolve",
   "interactionCancel", "terminalStart", "terminalRun", "openThreadFolder", "reviewInEditor", "updateHeldPrompt", "startHeldThread",
-  "setThreadDeadline",
+  "setThreadDeadline", "threadRemoteSpinoff",
 ] as const satisfies readonly (keyof ReturnType<typeof createRouter>)[]
 
 export type AppRouter = ReturnType<typeof createRouter>

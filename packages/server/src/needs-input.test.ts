@@ -4,7 +4,7 @@
 // declared-park.test.ts for the scheduler's correction of a fence that gives no answer.
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { AWAITING_QUESTIONS_MAX, AWAITING_STEP_VALUE_MAX, AWAITING_STEPS_MAX, awaitingMachine, awaitingNeedsInput, awaitingQuestions, awaitingSteps, NEEDS_INPUT_REQUIRED_AT, needsInputRequired, RETIRED_AWAITING_REPLACEMENT, splitAwaitingFrontmatter, type AwaitingHint } from "@ntwine/shared"
+import { AWAITING_HANDOFF_MAX, AWAITING_QUESTIONS_MAX, AWAITING_STEP_VALUE_MAX, AWAITING_STEPS_MAX, awaitingHandoff, awaitingMachine, awaitingNeedsInput, awaitingQuestions, awaitingSteps, NEEDS_INPUT_REQUIRED_AT, needsInputRequired, peerNamed, peersAvailableNote, RETIRED_AWAITING_REPLACEMENT, splitAwaitingFrontmatter, stripPeersAvailableNote, type AwaitingHint } from "@ntwine/shared"
 import { deriveAwaitingBackground, deriveNeedsYou, hasDeclaredWait, type RegisteredWatch } from "./board.ts"
 import { parkIsHonoured, readAwaitingPark, type GithubStatusBook } from "./awaiting.ts"
 import { armedTimerKeys, replyWaitPrompt } from "./thread-mentions.ts"
@@ -314,4 +314,65 @@ test("a `threads:` park on a live reply wait keeps the thread out of the queue; 
   assert.equal(needsYou(row(), tele(park), { timers: replyWait }), false)
   assert.equal(needsYou(row(), tele(park), { timers: new Set() }), true, "no live await behind the name")
   assert.equal(needsYou(row(), tele(), { timers: replyWait }), true, "the registration alone does not park")
+})
+
+// ---- SCOPED HANDOFFS (`machine:` + `handoff:`) AND PEER MATCHING ---------------------------------
+
+test("handoff: parses verbatim multi-line instructions with colons, hashes, backticks and dedent", () => {
+  const fence = [
+    "title: Verify on Mac",
+    "machine: ssalb-mbp",
+    "handoff: |",
+    "  Check `~/local/macos/setup.sh`: confirm `foo: bar` # keep comment",
+    "  1. Run `pnpm run test`",
+    "  2. Report pass/fail",
+    "---",
+    "Only the macOS check remains.",
+  ].join("\n")
+  const parsed = splitAwaitingFrontmatter(fence)
+  assert.equal(awaitingMachine(parsed.hints), "ssalb-mbp")
+  assert.equal(
+    awaitingHandoff(parsed.hints),
+    "Check `~/local/macos/setup.sh`: confirm `foo: bar` # keep comment\n1. Run `pnpm run test`\n2. Report pass/fail",
+  )
+  assert.equal(parsed.body, "Only the macOS check remains.")
+  // Inline form and long cap.
+  assert.equal(awaitingHandoff(splitAwaitingFrontmatter("machine: mac\nhandoff: Run `xcodebuild test`").hints), "Run `xcodebuild test`")
+  const over = "a".repeat(AWAITING_HANDOFF_MAX + 200)
+  const capped = awaitingHandoff(splitAwaitingFrontmatter(`machine: mac\nhandoff: |\n  ${over}`).hints)
+  assert.equal(capped?.length, AWAITING_HANDOFF_MAX)
+  assert.ok(capped?.endsWith("…"))
+})
+
+test("peerNamed matches case-insensitively and strips .local; peersAvailableNote round-trips through strip", () => {
+  const peers = [{ id: "p1", name: "ssalb-mbp" }, { id: "p2", name: "ssalb-desk" }]
+  assert.equal(peerNamed(peers, "SSALB-MBP.local")?.id, "p1")
+  assert.equal(peerNamed(peers, " ssalb-desk ")?.id, "p2")
+  assert.equal(peerNamed(peers, "macbook"), undefined)
+
+  const note = peersAvailableNote("ssalb-desk", ["ssalb-mbp"])
+  assert.match(note ?? "", /^⟦ntwine⟧ Paired machine now available: `ssalb-mbp`/)
+  assert.equal(stripPeersAvailableNote(`${note}\n\nCheck the Mac setup`), "Check the Mac setup")
+  assert.equal(stripPeersAvailableNote("Ordinary prompt"), "Ordinary prompt")
+})
+
+test("a live remote handoff watch covers a machine+handoff rest and moves it out of Ready into Waiting", () => {
+  const fence = awaiting({ kind: "machine", value: "ssalb-mbp" }, { kind: "handoff", value: "Run macOS verification" })
+  assert.equal(needsYou(row(), tele(fence)), true, "before sending, the human must click Send")
+  const handoffWatch: RegisteredWatch = {
+    id: "handoff:t:hnd_1",
+    kind: "handoff",
+    target: "hnd_1",
+    createdAt: new Date(Date.parse(AT) + 1_000).toISOString(),
+    expiresAt: new Date(NOW + 3_600_000).toISOString(),
+  }
+  assert.equal(needsYou(row(), tele(fence), { watches: [handoffWatch] }), false, "once sent, parent waits on the remote child")
+  assert.equal(deriveAwaitingBackground(row(), tele(fence), "turn-idle", false, NOW, undefined, false, {}, new Set(), new Set(), [handoffWatch]), true)
+  // If manual steps are also present alongside the handoff, the human is still needed.
+  const withSteps = awaiting(
+    { kind: "machine", value: "ssalb-mbp" },
+    { kind: "handoff", value: "Run macOS verification" },
+    { kind: "step", value: "Approve the OAuth prompt locally" },
+  )
+  assert.equal(needsYou(row(), tele(withSteps), { watches: [handoffWatch] }), true)
 })

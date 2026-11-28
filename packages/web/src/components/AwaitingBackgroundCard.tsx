@@ -26,7 +26,7 @@
 import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from "react"
 import { Bot, ChevronRight, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleX, Clock, GitMerge, GitPullRequestClosed, Hourglass, ListTodo, MessageSquare, TerminalSquare } from "lucide-react"
 import type { AwaitingHint, GithubIssueStatus, GithubWatchStatus, ThreadView, ThreadWatchView } from "@ntwine/shared"
-import { awaitingFenceTitle, awaitingMachine, awaitingSteps, isDirectSubAgent, replyWaitOf } from "@ntwine/shared"
+import { awaitingFenceTitle, awaitingHandoff, awaitingMachine, awaitingSteps, isDirectSubAgent, replyWaitOf } from "@ntwine/shared"
 import { subAgentName } from "../groups.ts"
 import { githubRefUrl } from "../lib/githubRef.ts"
 import { noteGithubRefs } from "../lib/githubHovercards.ts"
@@ -46,7 +46,7 @@ import { offersKeepWorking } from "../lib/keepWorking.ts"
 import { PRIMER, PRIMER_DANGER_LINK } from "../lib/primer.ts"
 import { LinkedHtml } from "./LinkedHtml.tsx"
 import { StepsDone, StepsList } from "./AwaitingSteps.tsx"
-import { SuggestedMoveButton, SuggestedPeer } from "./ThreadMove.tsx"
+import { SuggestedMoveButton, SuggestedPeer, SuggestedSendButton } from "./ThreadMove.tsx"
 import { KeepWorkingButton } from "./KeepWorking.tsx"
 import { useShellFolderHint } from "./ThreadTerminals.tsx"
 import { CARD_ACTION_EXPLAINER, CARD_ACTION_RADIUS, CardActions, CARD_BODY, CARD_LINK, CARD_PRIMARY_ACTION, CARD_SECONDARY_ACTION, QUEUE_WRAP, TranscriptCard } from "./TranscriptCard.tsx"
@@ -171,7 +171,12 @@ const SHELLS_ALONE_TITLE = "Agent terminals running"
  *  kind-naming title over a mixed table names only half the wait. */
 function shellsAlone(thread: Pick<ThreadView, "subAgents" | "bgShells" | "watches">): boolean {
   const shells = (thread.bgShells ?? []).filter((s) => s.state === "running").length
-  return shells > 0 && !awaitsResults(thread) && prWatcherCount(thread) === 0 && armedTimerWatches(thread).length === 0 && awaitedThreadWatches(thread).length === 0
+  return shells > 0 && !awaitsResults(thread) && prWatcherCount(thread) === 0 && armedTimerWatches(thread).length === 0 && awaitedThreadWatches(thread).length === 0 && remoteHandoffWatches(thread).length === 0
+}
+
+/** Armed remote spinoffs (scoped cross-machine handoffs) this thread is waiting on. */
+function remoteHandoffWatches(thread: Pick<ThreadView, "watches">): ThreadWatchView[] {
+  return (thread.watches ?? []).filter((w) => w.kind === "handoff" && w.state === "armed")
 }
 
 /** The thread's armed timers, as the board's watch rows state them (kind "timer" since 2026-08-24 —
@@ -541,7 +546,7 @@ function WaitRow({ mark, name, hint, status, onOpen, href, ghRef, title, testKin
    *  is right, because the whole row is the link. */
   ghRef?: string
   title?: string
-  testKind: "github" | "shell" | "agent" | "timer" | "thread"
+  testKind: "github" | "shell" | "agent" | "timer" | "thread" | "handoff"
   testId: string
 }) {
   // The name is the row's `flex-1` — unless a folder HINT follows it: the hint's zero-based box is then
@@ -845,6 +850,33 @@ function ThreadWaitRow({ watch, now }: { watch: ThreadWatchView; now: number }) 
   )
 }
 
+type RemoteHandoffRowProps = { watch: ThreadWatchView; now: number }
+
+function RemoteHandoffRow({ watch, now }: RemoteHandoffRowProps) {
+  const info = watch.handoff
+  const handle = info?.remoteHandle ? `@${info.remoteHandle}` : info?.remoteSlug ? `@${info.remoteSlug}` : watch.target
+  const peerName = info?.peerName ?? "paired machine"
+  const needsInput = info?.state === "needs_input"
+  const mark = needsInput
+    ? <CircleAlert size={12} className={ON_CAP} style={{ color: PRIMER.fgAttention }} />
+    : <Spinner tone="border-accent" />
+  const status = needsInput ? "needs input" : compactElapsedSince(watch.createdAt, now)
+  const title = [
+    info?.project ? `Running ${handle} in ${info.project} on ${peerName}` : `Running ${handle} on ${peerName}`,
+    info?.instructions,
+  ].filter(Boolean).join("\n\n")
+  return (
+    <WaitRow
+      testKind="handoff"
+      testId={watch.target}
+      mark={mark}
+      name={`${peerName} · ${handle}`}
+      title={title}
+      status={status}
+    />
+  )
+}
+
 // ---- THE LIVE SUB-AGENTS -------------------------------------------------------------------------
 // DIRECT children only. A descendant rides `subAgents` so other surfaces can nest the tree, but it was
 // dispatched by the child rather than by this thread's worker — and it has no retirement signal in this
@@ -935,11 +967,12 @@ function awaitingWaitItems(thread: Pick<ThreadView, "id" | "subAgents" | "bgShel
   const agents = liveAgents(thread)
   const timers = armedTimerWatches(thread)
   const threads = awaitedThreadWatches(thread)
-  return { prs, issues, shells, agents, timers, threads }
+  const handoffs = remoteHandoffWatches(thread)
+  return { prs, issues, shells, agents, timers, threads, handoffs }
 }
 
 function awaitingWaitGroups(thread: Pick<ThreadView, "id" | "subAgents" | "bgShells" | "watches" | "checkout">, now: number, opts: AwaitingWaitOptions = {}): Array<{ head: string; rows: ReactNode[] }> {
-  const { prs, issues, shells, agents, timers, threads } = awaitingWaitItems(thread, opts)
+  const { prs, issues, shells, agents, timers, threads, handoffs } = awaitingWaitItems(thread, opts)
   // GROUPED BY KIND (maintainer 2026-08-15: "Definitely group them by kind"), and the order is the one
   // the ops strip already settled, for the same reason: a sub-agent and a shell are running RIGHT NOW,
   // a watched PR is waiting on somebody else, and a timer is waiting on nothing but the clock. Read
@@ -953,6 +986,7 @@ function awaitingWaitGroups(thread: Pick<ThreadView, "id" | "subAgents" | "bgShe
     { head: "Issues", rows: issues.map((w) => <GithubWatchRow key={w.id} watch={w} />) },
     // Another agent's work, like a PR: waited on, not running here.
     { head: "Threads", rows: threads.map((w) => <ThreadWaitRow key={w.id} watch={w} now={now} />) },
+    { head: "Other machines", rows: handoffs.map((w) => <RemoteHandoffRow key={w.id} watch={w} now={now} />) },
     { head: "Timers", rows: timers.map((w) => <TimerRow key={w.id} watch={w} now={now} />) },
   ].filter((g) => g.rows.length > 0)
 }
@@ -1159,7 +1193,7 @@ export function AwaitingBackgroundCard({ thread, fence, body, onReplied, onReply
   // OPTIONAL since 2026-09-04: a fence card in a SUB-AGENT's own transcript has no owning thread, so it
   // has no rows and no verb — but it is still this card, at this heading, with this prose.
   // `checkout` joined on 2026-09-30: an agent terminal's row names its folder where the strip would.
-  thread?: Pick<ThreadView, "id" | "sessionId" | "kind" | "foreign" | "state" | "archived" | "awaitingBackground" | "waitStatus" | "runtime" | "bgSnoozed" | "subAgents" | "bgShells" | "watches" | "lastFence" | "checkout" | "lastAssistantAt" | "title" | "aiTitle" | "titleAuto" | "titleLocked" | "titleNamed" | "spawnedAt" | "backend" | "held" | "movedTo">
+  thread?: Pick<ThreadView, "id" | "sessionId" | "kind" | "foreign" | "state" | "archived" | "awaitingBackground" | "waitStatus" | "runtime" | "bgSnoozed" | "subAgents" | "bgShells" | "watches" | "lastFence" | "checkout" | "lastAssistantAt" | "title" | "aiTitle" | "titleAuto" | "titleLocked" | "titleNamed" | "spawnedAt" | "backend" | "held" | "movedTo" | "spinoffs">
   /** The fence this card STATES, when it is not the one the board is holding. Defaults to the thread's
    *  own `lastFence` — which is the at-rest case, and the only one until 2026-09-04.
    *
@@ -1194,14 +1228,26 @@ export function AwaitingBackgroundCard({ thread, fence, body, onReplied, onReply
   // every surface; the verbs that answer them only while the thread rests on them (restingOnSteps).
   const steps = awaitingSteps(hints)
   const stepsLive = thread !== undefined && restingOnSteps(thread, steps)
-  // `machine:` — the paired machine the rest of the work belongs on (2026-11-12). Its move leads the
-  // footer, white, while the thread rests on THIS fence — on a stale fence the move is no longer what was
-  // asked — and only when the name matches a paired machine (useSuggestedPeer).
+  // `machine:` — the paired machine the rest (or a scoped `handoff:` subset) of the work belongs on.
+  // Its Move / Send button leads the footer, white, while the thread rests on THIS fence — unless a
+  // scoped handoff has already been sent for this rest (then the card waits on that remote thread).
   const machine = awaitingMachine(hints)
+  const handoff = awaitingHandoff(hints)
+  const handoffHtml = useMarkdownHtml(handoff ?? "")
+  const restAtMs = Date.parse(thread?.lastAssistantAt ?? "")
+  const sentForRest = handoff !== null && thread !== undefined && (
+    (thread.spinoffs ?? []).some(
+      (s) => s.peerId !== undefined && (!Number.isFinite(restAtMs) || s.createdAt >= restAtMs),
+    ) ||
+    (thread.watches ?? []).some(
+      (w) => w.kind === "handoff" && w.state === "armed" && (!Number.isFinite(restAtMs) || Date.parse(w.createdAt) >= restAtMs),
+    )
+  )
   const stepsTitle = steps.length > 0 || machine !== null ? awaitingFenceTitle(hints) : null
-  const machineLive = thread !== undefined && restingOnMachine(thread, machine) && threadLifecycleAvailability(thread).archive
-  // Both are a wait on the READER, which takes the to-do glyph, the chip and the worker's own title.
-  const onReader = steps.length > 0 || machine !== null
+  const machineLive = thread !== undefined && !sentForRest && restingOnMachine(thread, machine) && threadLifecycleAvailability(thread).archive
+  // Both are a wait on the READER, which takes the to-do glyph, the chip and the worker's own title —
+  // except once a scoped handoff has been sent and no manual steps remain, when it becomes a remote wait.
+  const onReader = steps.length > 0 || (machine !== null && !sentForRest)
   const waiting = awaitsResults(work)
   // THE WORKER'S OWN HANDOFF, opening the card (maintainer 2026-08-24: "the rendered message at the
   // top of the card, followed by a horizontal divider, followed by all of the awaited items"). Until
@@ -1304,6 +1350,16 @@ export function AwaitingBackgroundCard({ thread, fence, body, onReplied, onReply
         // sub-agent's own transcript above all), and the sentence below is what it says instead.
         : groups.length === 0 && !hasUnrowedWork(work) && steps.length === 0 && machine === null ? <p className={CARD_BODY}>{AWAITING_NO_PROSE}</p>
         : null}
+      {handoff !== null && !sentForRest && (
+        <div data-awaiting-handoff className="mt-2.5 border-l border-border-strong pl-3">
+          {machine && (
+            <div className="mb-1 text-[10.5px] uppercase tracking-wide text-muted-55">
+              Task for {machine}
+            </div>
+          )}
+          <LinkedHtml className={`md-body ${QUEUE_WRAP} text-muted`} html={handoffHtml} />
+        </div>
+      )}
       {steps.length > 0 && <StepsList steps={steps} live={stepsLive} />}
       {unrowed.length > 1 && (
         // `gap-x-3` rather than a punctuation separator: the refs are a set of targets, not a sentence,
@@ -1360,7 +1416,13 @@ export function AwaitingBackgroundCard({ thread, fence, body, onReplied, onReply
           then Stop. */}
       {machineLive ? (
         <SuggestedPeer thread={thread!} machine={machine!}>
-          {(peer) => footerBand(peer ? <SuggestedMoveButton thread={thread!} peer={peer} className={`${CARD_PRIMARY_ACTION} disabled:opacity-60`} /> : null)}
+          {(peer) => footerBand(
+            peer
+              ? handoff !== null
+                ? <SuggestedSendButton thread={thread!} peer={peer} instructions={handoff} className={`${CARD_PRIMARY_ACTION} disabled:opacity-60`} />
+                : <SuggestedMoveButton thread={thread!} peer={peer} className={`${CARD_PRIMARY_ACTION} disabled:opacity-60`} />
+              : null,
+          )}
         </SuggestedPeer>
       ) : footerBand(null)}
     </TranscriptCard>

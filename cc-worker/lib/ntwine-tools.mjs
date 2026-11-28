@@ -1698,10 +1698,11 @@ async function activity() {
   // contradicts the contract: a `machine:` fence (like a `steps:` one) waits on the user and names no item.
   const machines = result?.machines && Array.isArray(result.machines.peers) && result.machines.peers.length > 0 ? result.machines : undefined
   const machinesBlock = !machines ? "" : (
-    `\n\nThis machine is ${machines.self}, paired with ${machines.peers.join(", ")}. When what is left has to happen on ` +
-    "one of those, rest on an ```awaiting fence with `machine: <name>` (and a `title:`): the user's card " +
-    "offers to move this thread there, and you continue on arrival. That fence is the whole request — " +
-    "there is no command for it — and it needs no other key."
+    `\n\nThis machine is ${machines.self}, paired with ${machines.peers.join(", ")}. Whenever any automatable work belongs on ` +
+    "one of those, rest on an ```awaiting fence with `machine: <name>` (and a `title:`): add a `handoff:` block " +
+    "when only a subset belongs there (offers Send to <peer> and keeps this thread alive/waiting here), or omit " +
+    "`handoff:` to move the whole thread there (offers Move to <peer> and continues on arrival). That fence is the " +
+    "whole request — there is no command for it — and it needs no other key."
   )
   if (!items.length) {
     if (questions.length > 0) {

@@ -1216,6 +1216,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           // same nudge twice, and the maintainer called it redundant. Arming one is the GOAL PANEL's job now,
           // and that panel prefills the default text without switching any trigger on.
           if (deadline) deps.storage.setDeadline(slug, deadline)
+          deps.storage.setPeersTold(slug, pairedMachines()?.peers ?? [])
           deps.storage.setBackend(slug, "codex")
           // The codex SESSION id (not the thread id) matches the rollout filename the tailer scans for.
           deps.storage.setAgentSession(slug, spawned.binding.codexSessionId)
@@ -1275,6 +1276,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
             permission_mode: permissionMode,
           })
           if (deadline) deps.storage.setDeadline(slug, deadline)
+          deps.storage.setPeersTold(slug, pairedMachines()?.peers ?? [])
           deps.storage.setBackend(slug, "acp")
           deps.storage.setAgentSession(slug, spawned.acpSessionId)
           deps.storage.setAcpAgent(slug, agentId)
@@ -1356,6 +1358,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           // without its anchor and fold the copied conversation as the thread's own.
           if (forkAnchor) deps.storage.setForkAnchor(slug, sessionId, forkAnchor)
           if (deadline) deps.storage.setDeadline(slug, deadline)
+          deps.storage.setPeersTold(slug, pairedMachines()?.peers ?? [])
           deps.storage.setBackend(slug, "claude")
           deps.storage.setClaudeRuntime(slug, "broker")
           deps.storage.setWorkerSurface(slug, "cli")

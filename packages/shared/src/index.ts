@@ -2,7 +2,7 @@ import { parse as parseYaml } from "yaml"
 import { z } from "zod"
 import { InteractionLifecycle, InteractionOpaqueId, InteractionRevision, InteractionThreadSlug } from "./interactions.ts"
 import { ThreadSlug } from "./thread-slug.ts"
-import { ThreadMoveStamp } from "./thread-handoff.ts"
+import { PeerId, RemoteHandoffOrigin, RemoteHandoffState, ThreadMoveStamp } from "./thread-handoff.ts"
 import { insideCodeFence } from "./code-fences.ts"
 import { ProjectSchedules, ThreadScheduleRef } from "./schedules.ts"
 import { formatDeadlineLeft, ThreadDeadlineView } from "./deadline.ts"
@@ -793,7 +793,7 @@ export function parseAskUserQuestionAnswers(result: unknown, questions: readonly
 //   prose bodies       narrowed to `reason:` so the fence is machine-checkable — then given back in full
 //                      below the `---` delimiter, where prose cannot be mistaken for structure.
 export const AwaitingHint = z.object({
-  kind: z.enum(["shell", "agent", "timer", "pr", "thread", "command", "terminal", "for", "title", "status", "needs_input", "step", "question", "machine"]),
+  kind: z.enum(["shell", "agent", "timer", "pr", "thread", "command", "terminal", "for", "title", "status", "needs_input", "step", "question", "machine", "handoff"]),
   value: z.string(),
 })
 export type AwaitingHint = z.infer<typeof AwaitingHint>
@@ -881,7 +881,7 @@ const AWAITING_KEY_RE = /^([a-z][a-z_-]*):\s*(\S.*)?$/i
  *  recognised here so they never fall to the body, but are read verbatim rather than as YAML (see
  *  splitAwaitingFrontmatter). Anything else falls through to the body. `needs-input` is the same key
  *  spelled the way the other hyphenated kinds are. */
-const AWAITING_YAML_KEYS = new Set(["shells", "agents", "timers", "prs", "threads", "commands", "terminals", "questions", "for", "title", "steps", "status", "needs_input", "needs-input", "machine"])
+const AWAITING_YAML_KEYS = new Set(["shells", "agents", "timers", "prs", "threads", "commands", "terminals", "questions", "for", "title", "steps", "status", "needs_input", "needs-input", "machine", "handoff"])
 
 /** Which singular hint kind each plural sequence key produces. The WIRE SHAPE is unchanged by the
  *  2026-08-24 cutover — every consumer still reads a flat `{kind, value}` list with SINGULAR kinds — so
@@ -903,7 +903,8 @@ const AWAITING_SEQUENCE_KEYS: { [key: string]: AwaitingItemKind | undefined } = 
  *  correction for the missing line could never be satisfied by re-sending it. */
 export const AWAITING_HINT_MAX = 8
 export const AWAITING_HINT_VALUE_MAX = 200
-const AWAITING_SCALAR_KINDS: ReadonlySet<AwaitingHint["kind"]> = new Set(["for", "title", "status", "needs_input", "machine"])
+const AWAITING_SCALAR_KINDS: ReadonlySet<AwaitingHint["kind"]> = new Set(["for", "title", "status", "needs_input", "machine", "handoff"])
+export const AWAITING_HANDOFF_MAX = 8_000
 
 /** `steps:` has caps of its own, and the list is appended AFTER the hints capped above, so a long list can
  *  never crowd a `prs:` entry out of AWAITING_HINT_MAX.
@@ -993,11 +994,12 @@ export function splitAwaitingFrontmatter(raw: string): { body: string; hints: Aw
   const yamlLines: string[] = []
   const titleLines: string[] = []
   const steps: string[] = []
+  const handoffLines: string[] = []
   // `structural` tracks whether the line we are on belongs to the YAML document. A block sequence's items
   // and any indented continuation belong to the KEY ABOVE THEM, so they follow that key's fate — which is
   // what keeps a retired `pr:` with its list underneath from orphaning a bare sequence into the parser.
-  // `inTitle` and `inSteps` are the same rule for the two keys that are prose: their lines follow them
-  // verbatim.
+  // `inTitle`, `inSteps`, and `inHandoff` are the same rule for the keys that carry prose: their lines
+  // follow them verbatim.
   // `threads:` names another ntwine thread this one asked with `ntwinectl message-thread` and
   // `await_reply: true`, by its `@handle` — and `@` is a character YAML reserves, so `threads: [@x]` is a
   // parse error that would cost the fence every lookup beside it. So its values are read verbatim too,
@@ -1009,6 +1011,7 @@ export function splitAwaitingFrontmatter(raw: string): { body: string; hints: Aw
   let structural = true
   let inTitle = false
   let inSteps = false
+  let inHandoff = false
   let inThreads = false
   let inTerminals = false
   for (const line of frontmatter) {
@@ -1018,6 +1021,7 @@ export function splitAwaitingFrontmatter(raw: string): { body: string; hints: Aw
       structural = AWAITING_YAML_KEYS.has(key)
       inTitle = key === "title"
       inSteps = key === "steps"
+      inHandoff = key === "handoff"
       inThreads = key === "threads"
       inTerminals = key === "terminals"
     }
@@ -1028,10 +1032,21 @@ export function splitAwaitingFrontmatter(raw: string): { body: string; hints: Aw
       structural = false
       inTitle = false
       inSteps = false
+      inHandoff = false
       inThreads = false
       inTerminals = false
     }
     if (inTitle) titleLines.push(m && key === "title" ? (m[2] ?? "") : line)
+    else if (inHandoff) {
+      if (m && key === "handoff") {
+        const inline = (m[2] ?? "").trim()
+        // Drop YAML block-scalar chomping markers (`|`, `|-`, `|+`, `>`, `>-`, `>+`) so a worker writing
+        // `handoff: |` doesn't get a literal `|` as its first line.
+        if (inline && !/^[|>][+-]?\d*$/.test(inline)) handoffLines.push(inline)
+      } else {
+        handoffLines.push(line)
+      }
+    }
     else if (inThreads || inTerminals) {
       const raw = m && (key === "threads" || key === "terminals") ? (m[2] ?? "") : (/^\s*-\s+(.*)$/.exec(line)?.[1] ?? "")
       const v = raw.trim()
@@ -1059,6 +1074,8 @@ export function splitAwaitingFrontmatter(raw: string): { body: string; hints: Aw
   // no consumer can draw a longer one. A title alone still parks nothing (see readAwaitingPark).
   const title = trimAwaitingTitle(titleLines.join(" "))
   if (title) parsed.hints.push({ kind: "title", value: title })
+  const handoff = readHandoffBlock(handoffLines)
+  if (handoff) parsed.hints.push({ kind: "handoff", value: handoff })
   const stepHints: AwaitingHint[] = steps
     .map(readStep)
     .filter(Boolean)
@@ -1128,6 +1145,27 @@ export function awaitingSteps(hints: readonly AwaitingHint[] | undefined): strin
  *  down to the id, so a gloss never costs the name. */
 export function awaitingQuestions(hints: readonly AwaitingHint[] | undefined): string[] {
   return (hints ?? []).filter((h) => h.kind === "question").map((h) => questionIdOf(h.value))
+}
+
+/** Dedent a verbatim `handoff:` block, preserving bullet lists and paragraphs cleanly. */
+function readHandoffBlock(lines: readonly string[]): string {
+  const nonEmpty = lines.filter((line) => line.trim().length > 0)
+  if (nonEmpty.length === 0) return ""
+  const indents = nonEmpty.map((line) => /^\s*/.exec(line)![0].length)
+  const common = Math.min(...indents)
+  const text = lines
+    .map((line) => (line.trim().length === 0 ? "" : line.slice(common)))
+    .join("\n")
+    .trim()
+  return text.length > AWAITING_HANDOFF_MAX ? `${text.slice(0, AWAITING_HANDOFF_MAX - 1).trimEnd()}…` : text
+}
+
+/** `handoff:` — scoped instructions for a paired machine (`machine:`), keeping this thread alive here.
+ *  Present ⇒ the card offers Send to <peer> (Remote Spinoff) rather than a whole-thread Move. */
+export function awaitingHandoff(hints: readonly AwaitingHint[] | undefined): string | null {
+  let handoff: string | null = null
+  for (const h of hints ?? []) if (h.kind === "handoff" && h.value.trim()) handoff = h.value.trim()
+  return handoff
 }
 
 /** `machine:` — the paired machine the rest of the work belongs on, as the worker wrote its name, or null
@@ -2859,6 +2897,34 @@ export function spinoffContext(input: {
   ].join("\n")
 }
 
+/** Context assembled for a REMOTE SPINOFF child (sent from a paired machine). Unlike local `spinoffContext`,
+ *  the parent thread lives on `fromMachine`, so local `read_thread` cannot reach it — and when `waiting` is
+ *  true, finishing with `ntwinectl done` delivers this thread's summary back to the parent automatically. */
+export function remoteSpinoffContext(input: {
+  fromMachine: string
+  parentSlug: string
+  parentTitle: string
+  parentHandle?: string
+  parentProjectName: string
+  waiting: boolean
+  request?: string
+  handoff?: string
+}): string {
+  const parent = spinoffParentRef(input)
+  const quote = (text: string) => text.trim().split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n")
+  const origin = `Sent from ${parent} on \`${input.fromMachine}\` (${input.parentProjectName}). Its conversation lives on \`${input.fromMachine}\`, so \`ntwinectl read-thread\` here cannot read it.`
+  const completion = input.waiting
+    ? `${parent} on \`${input.fromMachine}\` is waiting on this task — when you finish, report the concrete outcome in \`ntwinectl done\` so it automatically wakes with your result.`
+    : `${parent} on \`${input.fromMachine}\` is not waiting on this thread; sign off normally when done.`
+  return [
+    origin,
+    "",
+    ...(input.request?.trim() ? [`${parent}'s original request:`, "", quote(input.request), ""] : []),
+    ...(input.handoff?.trim() ? [`${parent}'s latest handoff:`, "", quote(input.handoff), ""] : []),
+    completion,
+  ].join("\n")
+}
+
 /** A FORKED spinoff child's first prompt (2026-09-30). On a Claude thread Spinoff forks the parent's
  *  session (server router.ts forkSpinoff): the child continues the parent's whole conversation, so there
  *  is no brief to write, and what the child needs instead is to be told, unmistakably, that the
@@ -3231,7 +3297,7 @@ export function parseOwnWatchExpiredWake(text: string): { kind: "shell" | "agent
 // So the board SYNTHESIZES one row per parseable `prs:` entry on the thread's standing fence. It is
 // derived state, not a registration: it appears when the worker parks, vanishes when it says anything
 // else, and carries no drop affordance, because there is no row to drop.
-export const ThreadWatchKind = z.enum(["shell", "github", "timer"])
+export const ThreadWatchKind = z.enum(["shell", "github", "timer", "handoff"])
 export type ThreadWatchKind = z.infer<typeof ThreadWatchKind>
 
 /** How a watched PR's checks stand right now, in the shape GitHub's own merge box states it: a rollup
@@ -3340,6 +3406,16 @@ export const ThreadWatchView = z.object({
    *  its status. Unlike `github` there is no polled half to be absent: a timer that exists is fully
    *  known, so a timer row always carries this. */
   timer: z.object({ fireAt: z.string(), prompt: z.string() }).strict().optional(),
+  /** `handoff` rows only: a scoped task dispatched to a paired machine (Remote Spinoff) that this
+   *  thread is waiting on. */
+  handoff: z.object({
+    peerName: z.string(),
+    remoteSlug: z.string(),
+    remoteHandle: z.string().optional(),
+    project: z.string().optional(),
+    state: RemoteHandoffState,
+    instructions: z.string(),
+  }).strict().optional(),
 }).strict()
 export type ThreadWatchView = z.infer<typeof ThreadWatchView>
 
@@ -5136,6 +5212,15 @@ export const SpinoffView = z.object({
   // link to it can go there. Absent for an end in this project — every same-project spinoff.
   parentProjectId: z.string().optional(),
   childProjectId: z.string().optional(),
+  // A REMOTE SPINOFF (scoped cross-machine handoff): the child runs on a paired machine while this parent
+  // stays alive here. All fields optional so local spinoffs stay identical.
+  peerId: PeerId.optional(),
+  peerName: z.string().optional(),
+  remoteProject: z.string().optional(),
+  remoteHandle: z.string().optional(),
+  remoteState: RemoteHandoffState.optional(),
+  remoteWaiting: z.boolean().optional(),
+  remoteSummary: z.string().optional(),
 }).strict()
 export type SpinoffView = z.infer<typeof SpinoffView>
 
@@ -5255,6 +5340,8 @@ export const ThreadView = z.object({
   // ARRIVED at. Optional for an older server.
   movedTo: ThreadMoveStamp.optional(),
   movedFrom: ThreadMoveStamp.optional(),
+  /** Scoped cross-machine handoff (Remote Spinoff) origin, when this thread was dispatched by a paired peer. */
+  handoffOrigin: RemoteHandoffOrigin.optional(),
   // Optional for snapshots from a server that predates link registration.
   links: z.array(ThreadLinkView).optional(),
   // Emoji either side pinned to the other's messages, keyed by sourceId (ThreadReactionView). Optional for
@@ -5661,7 +5748,7 @@ export function parkedOnRegistrationAlone(t: ThreadView): boolean {
   if (hasLiveSubAgents(t) || (t.bgShells ?? []).some((s) => s.state === "running")) return false
   const github = watches.some((w) => w.kind === "github" && w.state === "armed")
   if (github) return !t.needsYou && fenceNamesGithub(t) && !prChecksRunning(t)
-  return watches.some((w) => w.kind === "timer" && w.state === "armed")
+  return watches.some((w) => (w.kind === "timer" || w.kind === "handoff") && w.state === "armed")
 }
 
 // The FENCE, not the registry: the server parks only on a `prs:` line it could honour, so a
@@ -8334,6 +8421,12 @@ export const ServerEvent = z.discriminatedUnion("type", [
     // stream's own project: the server publishes it on EVERY open project's stream, because the rail
     // and the grid draw the same list in every tab whichever board that tab is on.
     type: z.literal("projects-changed"),
+  }).strict(),
+  z.object({
+    // The machine's PAIRED PEERS changed (pair, unpair, address edit, listener toggle). Payload-free and
+    // published on every open project's stream so `usePeersState` invalidates immediately instead of
+    // waiting out its 60s stale window.
+    type: z.literal("peers-changed"),
   }).strict(),
 ])
 export type ServerEvent = z.infer<typeof ServerEvent>

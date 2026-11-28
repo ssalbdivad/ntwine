@@ -149,6 +149,8 @@ export type AuditAction =
   | "peerUnpair"
   | "threadMoveOut"
   | "threadMoveIn"
+  | "threadHandoffOut"
+  | "threadHandoffIn"
 
 export interface AuditRecord {
   /** UTC, ISO 8601. */
