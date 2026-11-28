@@ -7,6 +7,7 @@ import { crossProjectHref, projectSlug } from "../lib/base-path.ts"
 import { spaNavigate } from "../lib/router.ts"
 import { composePending, editorFrontChanged, setEditorWindows } from "../lib/editorBridge.ts"
 import { embedded } from "../lib/embed.ts"
+import { invalidatePeers } from "./peers.ts"
 
 // The transport-agnostic board/notify handler — the stage-1 delta/seq/boot state machine, extracted so
 // BOTH transports drive it identically: SSE (sse.ts, the fallback) and the /ws multiplex (socket.ts).
@@ -24,6 +25,7 @@ export class BoardStream {
     event: Extract<ServerEvent, { type: "interactions-invalidated" }>,
   ) => void
   private readonly projectsChanged: () => void
+  private readonly peersChanged: () => void
 
   constructor(
     resync: () => void,
@@ -31,10 +33,12 @@ export class BoardStream {
       event: Extract<ServerEvent, { type: "interactions-invalidated" }>,
     ) => void = () => {},
     projectsChanged: () => void = () => {},
+    peersChanged: () => void = () => {},
   ) {
     this.resync = resync
     this.interactionsInvalidated = interactionsInvalidated
     this.projectsChanged = projectsChanged
+    this.peersChanged = peersChanged
   }
 
   // Drop the adopted seq — call on (re)connect so any stray delta arriving before the next keyframe
@@ -88,8 +92,16 @@ export class BoardStream {
         // list changed in SOME tab, and this one re-reads it (see `refreshProjectList` below).
         this.projectsChanged()
         break
+      case "peers-changed":
+        this.peersChanged()
+        break
     }
   }
+}
+
+/** Re-read the machine's paired peers list after pair/unpair/address changes in any tab or from a peer. */
+export function refreshPeers(queryClient: QueryClient | null | undefined): void {
+  if (queryClient) void invalidatePeers(queryClient)
 }
 
 /**

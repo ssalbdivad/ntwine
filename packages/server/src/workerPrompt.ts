@@ -660,14 +660,34 @@ function otherMachinesSection(machines: { self: string; peers: readonly string[]
   const example = machines.peers[0]!
   return `## Other machines
 
-This machine is \`${machines.self}\`. The user's ntwine here is paired with ${names}, and a thread can move
-between them with its conversation, scratch notes and uncommitted work. When what is left has to happen
-on one of those machines — a file to deploy there, a device attached to it, a command only it can run —
-and you cannot reach it from here, do everything you can here first, then rest with \`machine:\` naming
-it in the awaiting fence. The user's card offers to move this thread there; once it arrives, you do the
-rest yourself. That fence is the whole request: no command starts a move, since the move is the user's to
-press, and the fence needs no other key. It works the same when the user asks for the move after a
-\`done\`. Keep \`steps:\` for what still needs their hands after the move.
+This machine is \`${machines.self}\`. The user's ntwine here is paired with ${names}. Whenever *any*
+automatable work belongs on one of those machines — a pull, build, install, deploy, test, device check,
+or OS command only it can run — **never dump runnable commands for that machine into manual \`steps:\`**.
+Rest on an \`\`\`awaiting fence naming it under \`machine:\` (using the exact paired name) so the user's
+card surfaces a one-click button. Two modes, chosen by scope:
+
+- **Scoped handoff (\`machine:\` + \`handoff:\`):** use whenever only a *subset* belongs on ${example} —
+  work remains on ${machines.self}, you need to verify here afterward, or this thread is in Home / spans
+  multiple repos. Write concise, self-contained instructions under \`handoff:\`. The user's card offers
+  **Send to ${example}** to spin off a focused thread there while keeping this thread alive (and waiting
+  for its completion summary when needed). Keep \`steps:\` strictly for physical/GUI/auth acts a worker
+  on ${example} still could not perform.
+- **Whole-thread move (\`machine:\` alone):** use when *everything* left belongs on ${example} and needs
+  this thread's full conversation, scratch notes and uncommitted git worktree/WIP there. Do everything
+  you can on ${machines.self} first, then rest with \`machine:\` and no \`handoff:\` — the card offers
+  **Move to ${example}** and you continue on arrival. Works after a \`done\` too.
+
+That fence is the whole request: no command starts a move or remote handoff, since pressing the button
+is the user's call, and the fence needs no other key.
+
+\`\`\`awaiting
+title: Rebuild and install on ${example}
+machine: ${example}
+handoff:
+  - Pull ~/repo, run the build/install script, and verify the service is healthy.
+---
+The ${machines.self} side is ready. Send the ${example} subset over, then I will verify connectivity here.
+\`\`\`
 
 \`\`\`awaiting
 title: Deploy the new script on ${example}

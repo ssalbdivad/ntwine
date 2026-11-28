@@ -4,6 +4,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AgentRow, AwaitingBackgroundCard, AwaitingWaitTable, awaitingBackgroundLabel, awaitingBackgroundSubject, restingOnSteps, showsRestingCard, stoppableShellIds } from "./AwaitingBackgroundCard.tsx"
+import { MovedFromFact } from "./ThreadMove.tsx"
 import { CHILD_STALE_SHELL_TITLE } from "../lib/childOps.ts"
 import type { ThreadView } from "@ntwine/shared"
 
@@ -511,6 +512,71 @@ test("a machine fence at rest leads the footer with the move to that paired mach
   assert.doesNotMatch(withPeers(resting([{ kind: "machine", value: "nas" }])), /data-suggested-move/, "not a paired machine")
   assert.doesNotMatch(withPeers(resting([{ kind: "machine", value: "ssalb-xps" }], { runtime: "running" })), /data-suggested-move/, "not at rest on it")
   assert.doesNotMatch(withPeers(resting([{ kind: "machine", value: "ssalb-xps" }], { movedTo: { peerId: peer.id, peerName: "ssalb-xps", at: "2026-11-12T00:00:00.000Z" } })), /data-suggested-move/, "already moved")
+})
+
+test("a machine + handoff fence offers Send to <peer> with the scoped task, then switches to a waiting row once sent", () => {
+  const peer = { id: "0".repeat(32), name: "ssalb-mbp", url: "http://ssalb-mbp.local:9494", fingerprint: "0000 0000", pairedAt: "2026-11-12T00:00:00.000Z" }
+  const restedAt = "2026-11-28T10:00:00.000Z"
+  const hints = [
+    { kind: "machine" as const, value: "ssalb-mbp" },
+    { kind: "handoff" as const, value: "Verify LaunchAgent on macOS and report status." },
+  ]
+  const renderWithPeers = (t: Parameters<typeof AwaitingBackgroundCard>[0]["thread"]) => {
+    const client = new QueryClient()
+    client.setQueryData(["peersState"], { self: { name: "ssalb-desk", id: "1".repeat(32), fingerprint: "1111 1111", addresses: [] }, listener: { enabled: true, port: 9494 }, peers: [peer] })
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(AwaitingBackgroundCard, { thread: t })))
+  }
+  const prevDoc = globalThis.document
+  globalThis.document = { createElement: () => ({ innerHTML: "", content: { children: [] } }) } as never
+  try {
+    const before = renderWithPeers({
+      ...thread([], []),
+      lastAssistantAt: restedAt,
+      lastFence: { kind: "awaiting", body: "", hints },
+    } as Parameters<typeof AwaitingBackgroundCard>[0]["thread"])
+    assert.match(before, /data-awaiting-handoff/)
+    assert.match(before, /Task for ssalb-mbp/)
+    assert.match(before, /Verify LaunchAgent on macOS and report status\./)
+    assert.match(before, /<button[^>]*data-suggested-send[^>]*>Send to ssalb-mbp<\/button>/)
+    assert.doesNotMatch(before, /data-suggested-move/)
+
+    // Once sent for this rest, the handoff watch appears under "Other machines" and the Send button hides.
+    const afterSend = renderWithPeers({
+      ...thread([], []),
+      lastAssistantAt: restedAt,
+      lastFence: { kind: "awaiting", body: "", hints },
+      watches: [{
+        id: "handoff:demo:hnd_1",
+        kind: "handoff",
+        target: "hnd_1",
+        state: "armed",
+        createdAt: "2026-11-28T10:01:00.000Z",
+        handoff: { handoffId: "hnd_1", peerId: peer.id, peerName: "ssalb-mbp", remoteSlug: "verify-mac", remoteHandle: "verify-mac", remoteState: "running" },
+      }],
+    } as Parameters<typeof AwaitingBackgroundCard>[0]["thread"])
+    assert.doesNotMatch(afterSend, /data-suggested-send/)
+    assert.match(afterSend, /Other machines/)
+    assert.match(afterSend, /data-wait-kind="handoff"/)
+    assert.match(afterSend, /ssalb-mbp · @verify-mac/)
+  } finally {
+    globalThis.document = prevDoc
+  }
+})
+
+test("MovedFromFact renders From <peer> for a remote spinoff's handoffOrigin", () => {
+  const html = renderToStaticMarkup(createElement(MovedFromFact, {
+    thread: {
+      id: "verify-mac",
+      handoffOrigin: {
+        handoffId: "hnd_1", peerId: "p1", peerName: "ssalb-desk",
+        parentSlug: "sync-setup", parentHandle: "sync-setup", parentTitle: "Sync setup",
+        parentProjectName: "local", identities: [], at: "2026-11-28T10:01:00.000Z",
+      },
+    } as never,
+  }))
+  assert.match(html, /data-handoff-from/)
+  assert.match(html, /From ssalb-desk/)
+  assert.match(html, /Sent from @sync-setup on ssalb-desk/)
 })
 
 // A resting card whose handoff/transcript passes the full fence `body` renders it untruncated instead of

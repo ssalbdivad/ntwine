@@ -147,3 +147,56 @@ test("Message draws a child's first turn as the origin card, before the user-bub
 test("Message takes no thread", () => {
   assert.doesNotMatch(chatView, /export const Message = memo\(function Message\(\{[^}]*\bthread\b/)
 })
+
+test("remote SpinoffCard shows Sent to <peer>, remote handle, status and collapsible Result from <peer>", () => {
+  const remoteEdge = edge({
+    id: "hnd_0123456789abcdef",
+    childSlug: "verify-mac",
+    peerId: "p1",
+    peerName: "ssalb-mbp",
+    remoteProject: "local",
+    remoteHandle: "verify-mac",
+    remoteState: "done",
+    remoteWaiting: false,
+    remoteSummary: "- **Verified LaunchAgent** on macOS.",
+  })
+  board([thread({ id: "live-sub-agents", title: "Live sub agents", spinoffs: [remoteEdge] })])
+  const prevDoc = globalThis.document
+  globalThis.document = { createElement: () => ({ innerHTML: "", content: { children: [] } }) } as never
+  try {
+    const html = inThread("live-sub-agents", createElement(SpinoffCard, { id: remoteEdge.id, instructions: "Check LaunchAgent" }))
+    assert.match(html, /Sent to ssalb-mbp/)
+    assert.match(html, /@verify-mac/)
+    assert.match(html, />done</)
+    assert.match(html, /data-spinoff-remote-summary-toggle/)
+    assert.match(html, /Result from ssalb-mbp/)
+  } finally {
+    globalThis.document = prevDoc
+  }
+})
+
+test("remote SpinoffOriginCard heads with Sent from @parent on <peer> and folds Context from @parent on <peer>", () => {
+  board([thread({
+    id: "verify-mac",
+    title: "Verify Mac",
+    handoffOrigin: {
+      handoffId: "hnd_0123456789abcdef",
+      peerId: "p1",
+      peerName: "ssalb-desk",
+      parentSlug: "live-sub-agents",
+      parentHandle: "live-sub-agents",
+      parentTitle: "Live sub agents",
+      parentProjectName: "local",
+      identities: [],
+      at: "2026-11-28T10:00:00.000Z",
+    },
+  })])
+  const html = inThread("verify-mac", createElement(SpinoffOriginCard, {
+    instructions: "Check LaunchAgent",
+    context: createElement("p", null, "REMOTE-BRIEF"),
+  }))
+  assert.match(html, /Sent from/)
+  assert.match(html, /@live-sub-agents/)
+  assert.match(html, /on ssalb-desk/)
+  assert.match(html, /Context from @live-sub-agents on ssalb-desk/)
+})

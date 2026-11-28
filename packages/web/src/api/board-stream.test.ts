@@ -54,6 +54,18 @@ test("BoardStream reports a changed project list without touching the board's se
   assert.equal(resyncs, 0, "with no keyframe adopted, a board delta would resync here — this is not one")
 })
 
+test("BoardStream reports peer pairing changes without touching the board's sequence", () => {
+  let resyncs = 0
+  let peerChanges = 0
+  const stream = new BoardStream(() => resyncs++, () => {}, () => {}, () => peerChanges++)
+
+  stream.handle({ type: "peers-changed" })
+  stream.handle({ type: "peers-changed" })
+
+  assert.equal(peerChanges, 2)
+  assert.equal(resyncs, 0)
+})
+
 // A DESKTOP NOTIFICATION IS CLICKED LATER — often much later, since it is only ever raised while the
 // window is hidden. By then the tab may be showing a different project, and `openThread` opens a slug
 // in whatever project is showing. Slugs are unique only WITHIN a project, so the click did not fail

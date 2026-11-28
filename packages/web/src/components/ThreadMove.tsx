@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { Loader2 } from "lucide-react"
-import type { PeerView, ThreadMovePreview, ThreadMoveResult, ThreadView } from "@ntwine/shared"
+import { peerNamed, type PeerView, type ThreadHandoffPreview, type ThreadHandoffResult, type ThreadMovePreview, type ThreadMoveResult, type ThreadView } from "@ntwine/shared"
 import { useThreadApi, useThreadProjectId } from "../api/threadApi.tsx"
 import { errorText, usePeersState } from "../api/peers.ts"
 import { displayTitle } from "../groups.ts"
@@ -11,6 +11,9 @@ import { OPAQUE_PORTAL_SURFACE_ABOVE_DIALOG_Z } from "../lib/overlaySurface.ts"
 import { showToast } from "../store.ts"
 import { Dialog } from "./ui/Dialog.tsx"
 import { Select } from "./ui/Select.tsx"
+import { BLOCK_RADIUS } from "./TranscriptCard.tsx"
+
+export { peerNamed }
 
 // MOVING A THREAD TO ANOTHER MACHINE, as the human sees it (plans/thread-handoff.md § 6). Three pieces:
 //
@@ -151,13 +154,6 @@ export function MoveThreadDialog({ thread, peers, onClose, onMoved }: {
   )
 }
 
-/** The paired machine a worker's `machine:` names. Matched loosely, because the worker writes what it was
- *  told or what it saw in a hostname: case aside, and with `.local` or any domain dropped. */
-export function peerNamed(peers: readonly PeerView[], name: string): PeerView | undefined {
-  const key = (value: string) => value.trim().toLowerCase().replace(/\.local$/, "").split(".")[0]
-  return peers.find((peer) => key(peer.name) === key(name))
-}
-
 /**
  * THE MOVE A WORKER SUGGESTED (2026-11-12). A worker that rests with `machine: <name>` in its awaiting
  * fence is saying the rest of its work belongs on that paired machine (the contract's "Other machines"),
@@ -186,6 +182,171 @@ export function SuggestedMoveButton({ thread, peer, className }: { thread: Movab
         Move to {peer.name}
       </button>
       {open && <MoveThreadDialog thread={thread} peers={[peer]} onClose={() => setOpen(false)} />}
+    </>
+  )
+}
+
+type SendToPeerDialogProps = {
+  thread: MovableThread
+  peers: readonly PeerView[]
+  initialInstructions?: string
+  initialWait?: boolean
+  onClose: () => void
+  onSent?: (result: ThreadHandoffResult) => void
+}
+
+export function SendToPeerDialog({ thread, peers, initialInstructions = "", initialWait = true, onClose, onSent }: SendToPeerDialogProps) {
+  const api = useThreadApi()
+  const projectId = useThreadProjectId()
+  const [peerId, setPeerId] = useState(peers[0]!.id)
+  const [instructions, setInstructions] = useState(initialInstructions)
+  const [waitForCompletion, setWaitForCompletion] = useState(initialWait)
+  const [includeContext, setIncludeContext] = useState(true)
+  const peer = peers.find((candidate) => candidate.id === peerId) ?? peers[0]!
+  const preview = useQuery<ThreadHandoffPreview>({
+    queryKey: ["threadRemoteSpinoffPreview", projectId ?? "", thread.id, peer.id],
+    queryFn: () => api.threadRemoteSpinoffPreview({ slug: thread.id, peerId: peer.id }),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+  const send = useMutation({
+    mutationFn: () => api.threadRemoteSpinoff({
+      slug: thread.id,
+      peerId: peer.id,
+      instructions: instructions.trim(),
+      includeContext,
+      waitForCompletion,
+    }),
+    onSuccess: (result) => {
+      const targetHandle = result.handle ? `@${result.handle}` : `@${result.slug}`
+      const detail = result.waiting
+        ? `Started ${targetHandle} in ${result.project}. Waiting for it to finish.`
+        : `Started ${targetHandle} in ${result.project}.`
+      showToast(`Sent to ${result.peer.name}`, { detail })
+      onClose()
+      onSent?.(result)
+    },
+  })
+  const ready = preview.data !== undefined && preview.data.refusal === undefined && preview.data.unreachable === undefined && instructions.trim().length > 0
+  const unreachable = preview.data?.unreachable !== undefined
+  const failure = send.error ? errorText(send.error) : preview.error ? errorText(preview.error) : null
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => { if (!open && !send.isPending) onClose() }}
+      title={`Send task to ${peer.name}`}
+      className="w-[500px] max-w-[92vw] max-h-[82vh]"
+      footer={
+        <>
+          <button type="button" onClick={onClose} disabled={send.isPending} className={SECONDARY_BUTTON}>
+            Cancel
+          </button>
+          {unreachable ? (
+            <button type="button" onClick={() => void preview.refetch()} disabled={preview.isFetching} className={PRIMARY_BUTTON} data-handoff-retry>
+              Try again
+            </button>
+          ) : (
+            <button type="button" onClick={() => send.mutate()} disabled={!ready || send.isPending} className={PRIMARY_BUTTON} data-handoff-confirm>
+              {send.isPending && <Loader2 size={12} className="animate-spin" aria-hidden />}
+              {send.isPending ? "Sending…" : `Send to ${peer.name}`}
+            </button>
+          )}
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3 p-4 text-[12.5px] leading-relaxed text-muted" data-handoff-dialog>
+        {peers.length > 1 ? (
+          <Select
+            variant="bordered"
+            value={peer.id}
+            onValueChange={(next) => { setPeerId(next); send.reset() }}
+            options={peers.map((candidate) => ({ value: candidate.id, label: candidate.name }))}
+            indicatorPosition="right"
+            ariaLabel="Machine"
+            menuZClass={OPAQUE_PORTAL_SURFACE_ABOVE_DIALOG_Z}
+            disabled={send.isPending}
+          />
+        ) : null}
+        {preview.isFetching ? (
+          <p className="m-0 flex items-center gap-1.5" data-handoff-checking>
+            <Loader2 size={12} className="animate-spin" aria-hidden />
+            Checking with {peer.name}…
+          </p>
+        ) : preview.data?.unreachable ? (
+          <div className="flex flex-col gap-1" data-handoff-unreachable>
+            <p className="m-0 text-fg">{preview.data.unreachable}</p>
+            <p className="m-0 text-[11.5px] text-muted-70">Check that ntwine is running on {peer.name}, or change its address in Settings → Other machines.</p>
+          </div>
+        ) : preview.data?.refusal ? (
+          <p className="m-0 text-fg" data-handoff-refusal>{preview.data.refusal}</p>
+        ) : preview.data?.destination ? (
+          <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5" data-handoff-plan>
+            <dt>Runs in</dt>
+            <dd className="m-0 break-all font-mono text-[11.5px] text-fg" title={preview.data.destination.project}>
+              {preview.data.destination.home ? `Home (${preview.data.destination.dir})` : preview.data.destination.dir}
+            </dd>
+          </dl>
+        ) : null}
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[11.5px] text-muted">Instructions for {peer.name}</span>
+          <textarea
+            data-handoff-instructions
+            value={instructions}
+            onChange={(event) => setInstructions(event.target.value)}
+            rows={5}
+            placeholder={`What should ${peer.name} handle?`}
+            disabled={send.isPending}
+            className={`w-full resize-y ${BLOCK_RADIUS} border border-border bg-bg px-3 py-2 text-[12.5px] leading-5 text-fg outline-none transition-colors placeholder:text-muted-60 focus:border-accent`}
+          />
+        </label>
+        <div className="flex flex-col gap-1.5 text-[12px] text-muted">
+          <label className="flex cursor-pointer items-center gap-2 select-none">
+            <input
+              type="checkbox"
+              checked={waitForCompletion}
+              onChange={(event) => setWaitForCompletion(event.target.checked)}
+              disabled={send.isPending}
+              className="accent-fg"
+              data-handoff-wait
+            />
+            <span>Wait here and wake this thread when {peer.name} finishes</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 select-none">
+            <input
+              type="checkbox"
+              checked={includeContext}
+              onChange={(event) => setIncludeContext(event.target.checked)}
+              disabled={send.isPending}
+              className="accent-fg"
+              data-handoff-context
+            />
+            <span>Include summary context from this thread</span>
+          </label>
+        </div>
+        <p className="m-0 text-[11.5px] text-muted-70">This thread stays alive here while {peer.name} runs the scoped task.</p>
+        {failure ? <p className="m-0 text-[11.5px] text-danger" data-handoff-error>{failure}</p> : null}
+      </div>
+    </Dialog>
+  )
+}
+
+type SuggestedSendButtonProps = {
+  thread: MovableThread
+  peer: PeerView
+  instructions: string
+  className: string
+}
+
+export function SuggestedSendButton({ thread, peer, instructions, className }: SuggestedSendButtonProps) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <button type="button" className={className} onClick={() => setOpen(true)} onMouseDown={(e) => e.preventDefault()} data-suggested-send>
+        Send to {peer.name}
+      </button>
+      {open && <SendToPeerDialog thread={thread} peers={[peer]} initialInstructions={instructions} onClose={() => setOpen(false)} />}
     </>
   )
 }
@@ -301,17 +462,30 @@ export function MovedThreadNotice({ thread }: { thread: ThreadView }) {
   )
 }
 
-/** "From desktop", on the facts line of a thread that arrived from another machine. */
+/** "From desktop", on the facts line of a thread that arrived from another machine (moved or remote spinoff). */
 export function MovedFromFact({ thread, lead }: { thread: ThreadView; lead?: ReactNode }) {
   const now = useNowMs()
   const stamp = thread.movedFrom
-  if (!stamp) return null
-  const age = relativeAge(stamp.at, now)
+  if (stamp) {
+    const age = relativeAge(stamp.at, now)
+    return (
+      <>
+        {lead}
+        <span data-moved-from className="min-w-0 truncate whitespace-nowrap" title={`Moved here from ${stamp.peerName}${age ? ` ${age}` : ""}`}>
+          From {stamp.peerName}
+        </span>
+      </>
+    )
+  }
+  const origin = thread.handoffOrigin
+  if (!origin) return null
+  const age = relativeAge(origin.at, now)
+  const parentLabel = origin.parentHandle ? `@${origin.parentHandle}` : `@${origin.parentSlug}`
   return (
     <>
       {lead}
-      <span data-moved-from className="min-w-0 truncate whitespace-nowrap" title={`Moved here from ${stamp.peerName}${age ? ` ${age}` : ""}`}>
-        From {stamp.peerName}
+      <span data-handoff-from className="min-w-0 truncate whitespace-nowrap" title={`Sent from ${parentLabel} on ${origin.peerName}${age ? ` ${age}` : ""}`}>
+        From {origin.peerName}
       </span>
     </>
   )

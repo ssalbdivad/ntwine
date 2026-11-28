@@ -23,6 +23,10 @@ import type {
   PeerSetAddressInput,
   PeersState,
   PeerView,
+  ThreadHandoffInput,
+  ThreadHandoffPreview,
+  ThreadHandoffPreviewInput,
+  ThreadHandoffResult,
   ThreadMoveInput,
   ThreadMovePreview,
   ThreadMoveResult,
@@ -501,6 +505,8 @@ export interface Api {
   peerPing(input: PeerIdInput): Promise<PeerPingResult>
   threadMovePreview(input: ThreadMoveInput): Promise<ThreadMovePreview>
   threadMove(input: ThreadMoveInput): Promise<ThreadMoveResult>
+  threadRemoteSpinoffPreview(input: ThreadHandoffPreviewInput): Promise<ThreadHandoffPreview>
+  threadRemoteSpinoff(input: ThreadHandoffInput): Promise<ThreadHandoffResult>
   threadMoveRecall(input: ThreadMoveSlugInput): Promise<ThreadMoveResult>
   threadMoveKeepHere(input: ThreadMoveSlugInput): Promise<void>
   // Registering a folder as a project — the add-project dialog. Same authority as running `ntwine`
@@ -741,6 +747,8 @@ export const PROCEDURES = {
   peerPing: "mutation",
   threadMovePreview: "mutation",
   threadMove: "mutation",
+  threadRemoteSpinoffPreview: "mutation",
+  threadRemoteSpinoff: "mutation",
   threadMoveRecall: "mutation",
   threadMoveKeepHere: "mutation",
   projectPick: "mutation",

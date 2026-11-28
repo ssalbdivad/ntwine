@@ -10,7 +10,7 @@ import { dirname, join } from "node:path"
 import watcher from "@parcel/watcher"
 import { parseTodoStarters, type TodoStarter } from "./todo-steps.ts"
 import type { BoardSnapshot, ClaudeModel, ThreadScheduleRef, ThreadTerminal, ThreadView, RuntimeState, ThreadRecurringPrompt, ProviderError } from "@ntwine/shared"
-import { AskedQuestionSchema, BoardDiffer, PermissionMode, SnoozeUntil, ThreadSlug, activeBandThread, awaitingStatus, awaitingStatusWritten, awaitingMachine, awaitingSteps, inWaitingBand, isActivelyRunning, isDirectSubAgent, needsInputRequired, queueUrgency, questionAnswerMessage, terminalOutcome, threadQuestionDefaults, questionPassedOver, questionsCancelledWakeMessage, type AskedQuestion, type PermissionMode as PermissionModeValue, type QuestionAnswer, type QuestionDismissal } from "@ntwine/shared"
+import { AskedQuestionSchema, BoardDiffer, PermissionMode, SnoozeUntil, ThreadSlug, activeBandThread, awaitingStatus, awaitingStatusWritten, awaitingMachine, awaitingSteps, inWaitingBand, isActivelyRunning, isDirectSubAgent, needsInputRequired, parseHandoffOrigin, queueUrgency, questionAnswerMessage, terminalOutcome, threadQuestionDefaults, questionPassedOver, questionsCancelledWakeMessage, type AskedQuestion, type PermissionMode as PermissionModeValue, type QuestionAnswer, type QuestionDismissal, type RemoteHandoffState } from "@ntwine/shared"
 import type { Bus } from "./bus.ts"
 import { workDirOf, type Project } from "./project.ts"
 import { liftWorkingDir } from "./thread-cwd.ts"
@@ -888,7 +888,7 @@ export function answerAwaitingDelivery(rows: readonly ThreadQuestionRow[], lastU
  *  `declaredWaitIds` is the fence half. */
 export interface RegisteredWatch {
   id: string
-  kind: "shell" | "agent"
+  kind: "shell" | "agent" | "handoff"
   target: string
   createdAt: string
   expiresAt: string
@@ -1304,9 +1304,36 @@ export function fenceWatchViews(
   /** The ISSUE readings, from their own book — the twin of `github` for the rows whose subject is an
    *  issue. Defaulted empty so every caller and test that predates issues reads unchanged. */
   issueBook: GithubIssueStatusBook = {},
+  /** Armed remote spinoffs (scoped cross-machine handoffs) this thread is waiting on. */
+  waitingHandoffs: readonly ThreadSpinoffRow[] = [],
 ): ThreadView["watches"] {
   const seen = new Set<string>()
   const out: ThreadView["watches"] = []
+  for (const h of waitingHandoffs) {
+    if (!h.peer_name || !h.child_slug) continue
+    const dedupe = `handoff:${h.id}`
+    if (seen.has(dedupe)) continue
+    seen.add(dedupe)
+    const state: RemoteHandoffState =
+      h.remote_state === "needs_input" || h.remote_state === "done" || h.remote_state === "archived" || h.remote_state === "error"
+        ? h.remote_state
+        : "running"
+    out.push({
+      id: `handoff:${slug}:${h.id}`,
+      kind: "handoff" as const,
+      target: h.id,
+      state: "armed" as const,
+      createdAt: new Date(h.created_at).toISOString(),
+      handoff: {
+        peerName: h.peer_name,
+        remoteSlug: h.child_slug,
+        ...(h.remote_handle ? { remoteHandle: h.remote_handle } : {}),
+        ...(h.remote_project ? { project: h.remote_project } : {}),
+        state,
+        instructions: h.instructions,
+      },
+    })
+  }
   for (const t of armedTimers) {
     if (seen.has(`timer:${t.id}`)) continue
     seen.add(`timer:${t.id}`)
@@ -1439,6 +1466,17 @@ export function deriveDeliveryInFlight(
   )
 }
 
+function hasActiveRemoteHandoffForRest(
+  tele: SessionTelemetry | undefined,
+  armedWatches: readonly RegisteredWatch[],
+): boolean {
+  if (tele?.lastFence?.kind === "awaiting" && awaitingSteps(tele.lastFence.hints).length > 0) return false
+  const restMs = Date.parse(tele?.lastAssistantAt ?? "")
+  return armedWatches.some(
+    (w) => w.kind === "handoff" && (!Number.isFinite(restMs) || Date.parse(w.createdAt) >= restMs),
+  )
+}
+
 export function deriveNeedsYou(
   row: SessionRow,
   tele: SessionTelemetry | undefined,
@@ -1562,6 +1600,9 @@ export function deriveNeedsYou(
   // Explicit human move-to-Ready overrides an awaiting park for this rest (Waiting → Ready, or
   // Done → Ready when a watch/timer is still armed), never a live sub-agent.
   const humanUnparked = !hasLiveBackgroundWork(tele) && parkUnparked(row, tele)
+  // A live remote handoff (Remote Spinoff with Wait checked) sent for this rest moves the parent out of
+  // Ready into Waiting, unless manual `steps:` still need the human on this machine.
+  if (excuseLiveOwnWork && !humanUnparked && runtime === "turn-idle" && hasActiveRemoteHandoffForRest(tele, armedWatches)) return false
   const answered = tele?.lastFence?.kind === "awaiting" && awaitingStatusWritten(tele.lastFence.hints)
   if (answered || needsInputRequired(row.spawned_at)) {
     return needsInputQueues(row, tele, runtime, nowMs, excuseLiveOwnWork && !humanUnparked, registeredPrWatches, armedTimerIds)
@@ -2423,16 +2464,37 @@ function sessionThreadView(
     done: () => registries.done.get(row.slug),
     armedWatchCount: () => armedWatches.length,
   }, nowMs), rawTele, nowMs)
-  const needsYou = archived ? false : deriveNeedsYou(row, tele, runtime, interactionPresence.needsUser, nowMs, limitPause, true, deliveryProcessGone, github, registeredPrWatches, armedTimerIds, armedWatches, currentQuestionCount, answerInFlight, signoffNudgePending)
+  const threadSpinoffs = registries.spinoffs.get(row.slug) ?? []
+  const waitingHandoffs = threadSpinoffs.filter((o) => o.project_id === storage.projectId && o.parent_slug === row.slug && Boolean(o.peer_id) && o.remote_waiting === 1)
+  const restMs = Date.parse(tele?.lastAssistantAt ?? "")
+  const handoffCoversRest =
+    !archived &&
+    runtime === "turn-idle" &&
+    waitingHandoffs.length > 0 &&
+    !(tele?.lastFence?.kind === "awaiting" && awaitingSteps(tele.lastFence.hints).length > 0) &&
+    (!Number.isFinite(restMs) || waitingHandoffs.some((h) => h.created_at >= restMs)) &&
+    !interactionPresence.needsUser &&
+    !tele?.pendingAsk &&
+    !tele?.pendingQuestion &&
+    currentQuestionCount === 0 &&
+    !limitPause &&
+    !tele?.authFault &&
+    !tele?.providerError &&
+    !parkUnparked(row, tele)
+  const baseNeedsYou = archived ? false : deriveNeedsYou(row, tele, runtime, interactionPresence.needsUser, nowMs, limitPause, true, deliveryProcessGone, github, registeredPrWatches, armedTimerIds, armedWatches, currentQuestionCount, answerInFlight, signoffNudgePending)
+  const needsYou = handoffCoversRest ? false : baseNeedsYou
   const queuedForReply = needsYou && queuedOnlyForReply(row, tele, nowMs, (r) =>
     deriveNeedsYou(r, tele, runtime, interactionPresence.needsUser, nowMs, limitPause, true, deliveryProcessGone, github, registeredPrWatches, armedTimerIds, armedWatches, currentQuestionCount, answerInFlight, signoffNudgePending))
   const deliveryInFlight = !archived && deriveDeliveryInFlight(row, runtime, needsYou, deliveryProcessGone, answerInFlight || signoffNudgePending, nowMs)
-  const awaitingBackground = archived ? false : deriveAwaitingBackground(row, tele, runtime, interactionPresence.needsUser, nowMs, limitPause, deliveryProcessGone, github, registeredPrWatches, armedTimerIds, armedWatches, currentQuestionCount)
+  const baseAwaitingBackground = archived ? false : deriveAwaitingBackground(row, tele, runtime, interactionPresence.needsUser, nowMs, limitPause, deliveryProcessGone, github, registeredPrWatches, armedTimerIds, armedWatches, currentQuestionCount)
+  const awaitingBackground = !archived && runtime === "turn-idle" && (baseAwaitingBackground || handoffCoversRest)
   // hasFreshDelivery rather than deliveryInFlight: the spin stops after a minute, and a message still on
   // its way past that keeps its row where it was rather than parking it in Waiting. A sign-off nudge on
   // its way counts the same: the worker is about to be woken.
   const messageInFlight = answerInFlight || signoffNudgePending || hasFreshDelivery(row, deliveryProcessGone)
   const waitStatus = archived ? undefined
+    // A waiting remote spinoff keeps the parent in Waiting until the paired machine reports back.
+    : handoffCoversRest && !messageInFlight ? "watching"
     // A done the human parked on its watch is a `watching` rest — deriveWaitStatus reads only awaiting
     // fences and live work, and a done is neither (doneParkedOnWatch).
     : runtime === "turn-idle" && !needsYou && !messageInFlight && doneParkedOnWatch(row, tele, registeredPrWatches) ? "watching"
@@ -2496,23 +2558,35 @@ function sessionThreadView(
     // Moved to or from another machine (thread-move.ts): the stub names where it went, the arrival where it came from.
     ...(movedStamp(row.moved_to) ? { movedTo: movedStamp(row.moved_to) } : {}),
     ...(movedStamp(row.moved_from) ? { movedFrom: movedStamp(row.moved_from) } : {}),
+    ...(parseHandoffOrigin(row.handoff_origin) ? { handoffOrigin: parseHandoffOrigin(row.handoff_origin) } : {}),
     links: (registries.links.get(row.slug) ?? []).map(threadLinkView),
     ...(registries.reactions.get(row.slug)?.length ? { reactions: threadReactionViews(registries.reactions.get(row.slug)!) } : {}),
-    spinoffs: (registries.spinoffs.get(row.slug) ?? []).map((o) => {
+    spinoffs: threadSpinoffs.map((o) => {
       // The end in ANOTHER project, named by its project (a cross-project spinoff).
       const childProject = o.child_project_id ?? o.project_id
+      const remoteState =
+        o.remote_state === "running" || o.remote_state === "needs_input" || o.remote_state === "done" || o.remote_state === "archived" || o.remote_state === "error"
+          ? o.remote_state
+          : undefined
       return {
         id: o.id, parentSlug: o.parent_slug, childSlug: o.child_slug,
         instructions: o.instructions, createdAt: o.created_at,
         ...(o.project_id !== storage.projectId ? { parentProjectId: o.project_id } : {}),
-        ...(childProject !== storage.projectId ? { childProjectId: childProject } : {}),
+        ...(!o.peer_id && childProject !== storage.projectId ? { childProjectId: childProject } : {}),
+        ...(o.peer_id ? { peerId: o.peer_id } : {}),
+        ...(o.peer_name ? { peerName: o.peer_name } : {}),
+        ...(o.remote_project ? { remoteProject: o.remote_project } : {}),
+        ...(o.remote_handle ? { remoteHandle: o.remote_handle } : {}),
+        ...(remoteState ? { remoteState } : {}),
+        ...(o.remote_waiting === 1 ? { remoteWaiting: true } : {}),
+        ...(o.remote_summary ? { remoteSummary: o.remote_summary } : {}),
       }
     }),
     // ONE SOURCE: the FENCE. Both kinds are derived from what the worker wrote — `prs:` entries
     // become the github rows, `watch:` lines the shell rows — so this strip lists exactly what will
     // actually wake the thread, and the two cannot drift into claiming different things. There is no
     // registry behind either any more (`thread_watch`, retired 2026-08-14).
-    watches: fenceWatchViews(row.slug, tele, tele?.lastAssistantAt, github, armedPrWatches, armedTimers, armedWatches, issueBook),
+    watches: fenceWatchViews(row.slug, tele, tele?.lastAssistantAt, github, armedPrWatches, armedTimers, armedWatches, issueBook, waitingHandoffs),
     pendingAsk: tele?.pendingAsk ? { questions: tele.pendingAsk.questions } : undefined,
     pendingQuestion: tele?.pendingQuestion ?? false,
     questions,

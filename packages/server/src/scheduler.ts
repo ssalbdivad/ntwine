@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { createHash, randomUUID } from "node:crypto"
-import { awaitingStatus, needsInputRequired, PARK_CORRECTION_NAMES_LEAD, PARK_CORRECTION_RETIRED_LEAD, interruptEndedSubAgentsMessage, type InterruptEndedSubAgent, parkExpiredWakeMessage, parkFinishedWakeMessage, prWatchExpiredWakeMessage, ownWatchExpiredWakeMessage, mergeAnswerMessages, commandWatchPassedWakeMessage, commandWatchExpiredWakeMessage, commandWatchCancelledWakeMessage, mergedWakeMessage, questionAnswerMessage, threadQuestionDefaults, questionsCancelledWakeMessage, type QuestionAnswer, type QuestionDismissal, RETIRED_AWAITING_REPLACEMENT, retiredAwaitingKindsIn, compactionPromptMessage, goalLimitMessage, limitResumeSteer, limitModelSwitchSteer, formatGithubWakeSteer, GithubWakeItem, type GithubWatchStatus, type GithubIssueStatus, prWatchWakeMessage, issueWatchWakeMessage, shellDoneMessage, terminalOutcome, terminalWakeMessage, terminalWatchExpiredWakeMessage, terminalControlWakeMessage, type ThreadTerminal, restPromptMessage, schedulePromptMessage, timerPromptMessage, signoffNudgeMessage, strayShellsMessage, type SignoffLiveOps, liveOpsLines, isDirectSubAgent, wakeDeliveryToken, wakeTimeHeader, stripWakeTimeHeader, type QuotaSnapshot, deadlineStageDue, type DeadlineStage } from "@ntwine/shared"
+import { awaitingStatus, needsInputRequired, parseHandoffOrigin, peerNamed, threadHandle, type RemoteHandoffState, PARK_CORRECTION_NAMES_LEAD, PARK_CORRECTION_RETIRED_LEAD, interruptEndedSubAgentsMessage, type InterruptEndedSubAgent, parkExpiredWakeMessage, parkFinishedWakeMessage, prWatchExpiredWakeMessage, ownWatchExpiredWakeMessage, mergeAnswerMessages, commandWatchPassedWakeMessage, commandWatchExpiredWakeMessage, commandWatchCancelledWakeMessage, mergedWakeMessage, questionAnswerMessage, threadQuestionDefaults, questionsCancelledWakeMessage, type QuestionAnswer, type QuestionDismissal, RETIRED_AWAITING_REPLACEMENT, retiredAwaitingKindsIn, compactionPromptMessage, goalLimitMessage, limitResumeSteer, limitModelSwitchSteer, formatGithubWakeSteer, GithubWakeItem, type GithubWatchStatus, type GithubIssueStatus, prWatchWakeMessage, issueWatchWakeMessage, shellDoneMessage, terminalOutcome, terminalWakeMessage, terminalWatchExpiredWakeMessage, terminalControlWakeMessage, type ThreadTerminal, restPromptMessage, schedulePromptMessage, timerPromptMessage, signoffNudgeMessage, strayShellsMessage, type SignoffLiveOps, liveOpsLines, isDirectSubAgent, wakeDeliveryToken, wakeTimeHeader, stripWakeTimeHeader, type QuotaSnapshot, deadlineStageDue, type DeadlineStage } from "@ntwine/shared"
 import { GITHUB_ISSUE_STATUS_SETTING, GITHUB_STATUS_SETTING, terminalLives, terminalAwaitKey, type TerminalLive, liveActivityOf, parkExpiresAt, parkIsHonoured, parkOnHuman, readAwaitingPark, unaccountedItems, type LiveActivity } from "./awaiting.ts"
-import { isHeldRow, terminalNotesOf, type ThreadTerminalRow, type CommandWatchRow, type PrWatchRow, type SessionRow, type Storage, type ThreadQuestionRow } from "./storage.ts"
+import { isHeldRow, terminalNotesOf, type ThreadSpinoffRow, type ThreadTerminalRow, type CommandWatchRow, type PrWatchRow, type SessionRow, type Storage, type ThreadQuestionRow } from "./storage.ts"
 import type { CommandRunResult, CommandWatchService } from "./command-watch.ts"
 import type { Tailer } from "./tailer.ts"
 import type { SessionTelemetry } from "./tailer.ts"
@@ -1075,6 +1075,44 @@ export function enqueueMoveArrivalWake(
   }, input.nowMs ?? Date.now())
 }
 
+export const REMOTE_HANDOFF_FENCE_PREFIX = "remote-handoff"
+function isRemoteHandoffFenceId(fenceId: string): boolean {
+  return fenceId.startsWith(`${REMOTE_HANDOFF_FENCE_PREFIX}:`)
+}
+
+export function enqueueRemoteHandoffWake(
+  storage: Storage,
+  input: {
+    slug: string
+    sessionId: string
+    handoffId: string
+    peerName: string
+    remoteSlug: string
+    remoteHandle?: string
+    state: RemoteHandoffState
+    summary?: string
+    nowMs?: number
+  },
+): void {
+  const nowMs = input.nowMs ?? Date.now()
+  const fenceId = `${REMOTE_HANDOFF_FENCE_PREFIX}:${input.handoffId}`
+  const label = input.remoteHandle ? `@${input.remoteHandle}` : `@${input.remoteSlug}`
+  const verb = input.state === "done" ? "finished" : input.state === "error" ? "errored" : "was archived"
+  const body = input.summary?.trim()
+    ? `⟦ntwine⟧ Remote handoff ${label} on \`${input.peerName}\` ${verb}:\n\n${input.summary.trim()}`
+    : `⟦ntwine⟧ Remote handoff ${label} on \`${input.peerName}\` ${verb} with no summary.`
+  const clock = wakeTimeHeader(nowMs, null, rowDeadline(storage.getSession(input.slug))?.atMs)
+  createWakeDeliveryStore(storage.scope).enqueue({
+    id: wakeDeliveryId(input.slug, input.sessionId, fenceId),
+    slug: input.slug,
+    sessionId: input.sessionId,
+    fenceId,
+    hintKey: fenceId,
+    message: `${body}\n\n${clock}`,
+    reason: `remote handoff ${label} on ${input.peerName} ${verb}`,
+  }, nowMs)
+}
+
 /** THE HUMAN MOVED THE CLOCK (router setThreadDeadline → deadline.ts deadlineNoticeMessage). Bound to the
  *  change still standing: a set is keyed on the generation it minted (`set:<deadline_set_at>`) and
  *  superseded the moment the deadline moves again, a clear (`clear:<instant>`) the moment one is set
@@ -1484,6 +1522,12 @@ export interface SchedulerDeps {
   // or a cold daemon never holds up this project's other wakes; `drain` is what `stop` awaits so no launch
   // outlives the scheduler that started it. Absent ⇒ no schedule ever fires (tests of other sources).
   scheduledThreads?: { evalDue(nowMs: number): void; drain(): Promise<void> }
+  /** Cross-machine peer hooks: validate `machine:` names, poll waiting remote spinoffs, and push child completion. */
+  remoteHandoffs?: {
+    peers(): readonly { name: string }[]
+    poll(spinoff: ThreadSpinoffRow): Promise<void>
+    push(peerId: string, payload: { handoffId: string; parentSlug: string; identities: string[]; state: RemoteHandoffState; handle?: string; summary?: string }): Promise<boolean>
+  }
 }
 
 export type SchedulerCrashPoint = "after-enqueue" | "after-claim" | "after-delivery" | "after-ack"
@@ -1669,6 +1713,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     if (isMoveArrivalFenceId(item.fenceId)) {
       const humanAt = Date.parse(tele.lastHumanAt ?? "")
       if (Number.isFinite(humanAt) && humanAt >= item.createdAt) return "superseded"
+      return tele.turn === "idle" ? "current-idle" : "current-busy"
+    }
+    // A remote handoff completion is a fact about the peer thread that finished, like a PR or thread reply.
+    if (isRemoteHandoffFenceId(item.fenceId)) {
       return tele.turn === "idle" ? "current-idle" : "current-busy"
     }
     // An over-budget warning is bound to its shell STILL RUNNING under the SAME deadline. The worker
@@ -2675,6 +2723,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       // falls through the malformed-fence skip below and is simply honoured; with one, it expires.
       // `questions:` name the human the same way (2026-10-05), and the answer is the wake.
       const nameless = park.items.length === 0 && !parkOnHuman(park)
+      // Validate `machine:` against live paired machines whenever the peer service is wired: an unknown
+      // nickname (`Mac` instead of `Davids-MacBook-Pro`) or an unpaired host would silently draw no button.
+      const knownPeers = deps.remoteHandoffs?.peers()
+      const invalidMachine = Boolean(
+        park.machine && knownPeers !== undefined && !peerNamed(knownPeers, park.machine),
+      )
       // HONOURED ⇒ the corrective allowance comes back. A park ntwine can actually honour is the one
       // event that proves a correction landed, and — unlike any activity signal — not one ntwine can
       // cause by correcting. Guarded on a non-zero count so this is a transition, not a write on every
@@ -2686,11 +2740,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       // ntwine now derives the answer from what the fence names (awaitingStatus in @ntwine/shared), so a
       // fence that names something always has one, and the only fence left without one names nothing —
       // which the `nameless` correction below already covers.
-      if (parkIsHonoured(park, live) && (row.park_bumps ?? 0) > 0) deps.storage.resetParkBumps(row.slug)
-      if (dead.length === 0 && !expired && !nameless) continue
+      if (parkIsHonoured(park, live) && !invalidMachine && (row.park_bumps ?? 0) > 0) deps.storage.resetParkBumps(row.slug)
+      if (dead.length === 0 && !expired && !nameless && !invalidMachine) continue
       // A park with no `for:` here is one on the human alone (steps or questions): it has no clock, so
       // nothing below applies. Every park naming an item has one — written, or its items' default.
-      if (park.forMs === null && !nameless) continue
+      if (park.forMs === null && !nameless && !invalidMachine) continue
 
       // FINISHED IS NOT THE SAME AS MISSING, and conflating them is what drove the worst churn observed.
       // `read-the-file-read-up` wrote 284 awaiting fences: it parked on a build, the build FINISHED, and
@@ -2870,6 +2924,20 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           "fence. If you are not waiting on anything, you are not awaiting — end with ```done, or register",
           "a question with `ntwinectl ask`.",
         ].join("\n")
+        : invalidMachine && park.machine
+        ? [
+          `${PARK_CORRECTION_NAMES_LEAD}\`machine: ${park.machine}\`, which matches no paired machine — so the user's card cannot draw a Move or Send button.`,
+          "",
+          ...(knownPeers && knownPeers.length > 0
+            ? [
+              `Paired machines right now: ${knownPeers.map((p) => `\`${p.name}\``).join(", ")}.`,
+              "Re-rest using one of those exact names in `machine:` (with `handoff:` for a scoped subset, or alone for a whole-thread move).",
+            ]
+            : [
+              "This machine is not paired with any other machine right now.",
+              "Run `ntwinectl activity` after pairing, or use `steps:` if only the user can perform the remaining actions.",
+            ]),
+        ].join("\n")
         : nameless
         ? [
           `${PARK_CORRECTION_NAMES_LEAD}nothing to wait on, so it is not a park — your thread is still`,
@@ -2918,14 +2986,14 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           "(`ntwinectl ask`) if there is nothing left to wait for.",
         ].join("\n")
 
-      const cause = retired.length > 0 ? "retired" : nameless ? "nameless" : expired ? "expired" : "dead"
+      const cause = retired.length > 0 ? "retired" : invalidMachine ? "machine" : nameless ? "nameless" : expired ? "expired" : "dead"
       // THE IDS, INLINE — not a tool name. Every correction here used to end at "use
       // `mcp__ntwine__activity`", which a worker dispatched before that tool existed cannot call: its MCP
       // server is frozen at dispatch. Those are precisely the threads still writing fences this check
       // refuses, so the one remedy on offer was unreachable by the population that needed it. The lines
       // below can be copied straight into a fence, and the tool remains the on-demand form of the same
       // list. `expired` is excluded: its status list already names every item, by definition still live.
-      const ops = cause === "expired" ? [] : liveOpsLines({
+      const ops = cause === "expired" || cause === "machine" ? [] : liveOpsLines({
         shells: (tele.bgShells ?? []).filter((sh) => sh.state === "running").map((sh) => ({ id: sh.taskId ?? sh.id, label: sh.label })),
         subAgents: (tele.subAgents ?? []).filter((a) => a.state === "running").map((a) => ({ id: a.taskId ?? a.id, label: a.label })),
         ...timerOpsOf(deps.storage, row.slug),
@@ -2944,7 +3012,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         ? `${head}\n${ops.join("\n")}`
         // A wait that FINISHED is not a fence naming nothing: its head already says "read the result and
         // carry on", and the "nothing could wake you, finish in done" tail contradicted it.
-        : cause === "expired" || allFinished
+        : cause === "expired" || cause === "machine" || allFinished
         ? head
         : `${head}\n\nYou have NOTHING running right now — no shell, no sub-agent, no timer, no registered\npull request. There is nothing that could wake you, so this thread is not awaiting: finish in\n\`\`\`done, or register a question with \`ntwinectl ask\`.`
       // THE CONSECUTIVE CAP, and the reason SOURCE 12 needed one. A correction is only worth sending to a
@@ -4199,6 +4267,45 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     return { outcome: w.last_outcome, exitCode: w.last_exit, output: w.last_output ?? "" }
   }
 
+  const REMOTE_HANDOFF_POLL_MS = 30_000
+  const remoteHandoffPollsInFlight = new Set<string>()
+  const remoteHandoffPushed = new Set<string>()
+
+  function evalRemoteHandoffs(nowMs: number): void {
+    const hook = deps.remoteHandoffs
+    if (!hook) return
+    // 1. Origin side: poll every waiting remote spinoff on a 30s cadence (NAT-proof fallback).
+    for (const row of deps.storage.listWaitingRemoteSpinoffs()) {
+      if (remoteHandoffPollsInFlight.has(row.id)) continue
+      if (row.remote_checked_at && nowMs - row.remote_checked_at < REMOTE_HANDOFF_POLL_MS) continue
+      remoteHandoffPollsInFlight.add(row.id)
+      void hook.poll(row).catch(() => {}).finally(() => { remoteHandoffPollsInFlight.delete(row.id) })
+    }
+    // 2. Destination side: push completion best-effort as soon as a remote-spinoff child reaches done/archived.
+    for (const row of deps.storage.allSessions()) {
+      const origin = parseHandoffOrigin(row.handoff_origin)
+      if (!origin) continue
+      const tele = deps.tailer.get(row.slug)
+      const done = registeredDoneFence(deps.storage.getThreadDone(row.slug), tele?.lastUserAt, tele?.lastToolCallAt, tele)
+      const archived = row.state === "archived" || row.archived === 1
+      if (!done && !archived) continue
+      const state: RemoteHandoffState = done ? "done" : "archived"
+      const summary = done ? done.body.trim() : (tele?.lastAssistant?.trim() || undefined)
+      const key = `${origin.handoffId}:${state}:${summary?.length ?? 0}`
+      if (remoteHandoffPushed.has(key)) continue
+      remoteHandoffPushed.add(key)
+      const handle = deps.threadHandle?.(row.slug) ?? (row.title ? threadHandle(row.title) : undefined) ?? row.slug
+      void hook.push(origin.peerId, {
+        handoffId: origin.handoffId,
+        parentSlug: origin.parentSlug,
+        identities: origin.identities,
+        state,
+        handle,
+        ...(summary ? { summary } : {}),
+      }).catch(() => {})
+    }
+  }
+
   function evalCommandWatches(nowMs: number): void {
     // EXPIRY FIRST, so an expired watch never runs once more on its way out. Wake THEN settle: a crash
     // between the two leaves the row armed and expired, and the next pass re-enqueues under the same
@@ -5325,6 +5432,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     } catch (err) {
       if (err instanceof InjectedSchedulerCrash) throw err
       log(`waker: terminal-wait pass failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
+      evalRemoteHandoffs(now())
+    } catch (err) {
+      if (err instanceof InjectedSchedulerCrash) throw err
+      log(`waker: remote-handoff pass failed: ${err instanceof Error ? err.message : String(err)}`)
     }
     try {
       await evalShellBudgets(now())

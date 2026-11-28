@@ -87,6 +87,104 @@ export const ThreadMoveSlugInput = z.object({ slug: ThreadSlug }).strict()
 export type ThreadMoveSlugInput = z.infer<typeof ThreadMoveSlugInput>
 
 /**
+ * Preview for a scoped cross-machine handoff (Remote Spinoff): resolves which project on the peer will
+ * host the focused child thread (matching by git remote, falling back to the peer's Home workspace).
+ */
+export const ThreadHandoffPreviewInput = z.object({ slug: ThreadSlug, peerId: PeerId }).strict()
+export type ThreadHandoffPreviewInput = z.infer<typeof ThreadHandoffPreviewInput>
+
+export const ThreadHandoffPreview = z.object({
+  peer: z.object({ id: PeerId, name: z.string() }),
+  refusal: z.string().optional(),
+  unreachable: z.string().optional(),
+  destination: z.object({ project: z.string(), dir: z.string(), home: z.boolean().optional() }).optional(),
+})
+export type ThreadHandoffPreview = z.infer<typeof ThreadHandoffPreview>
+
+export const ThreadHandoffInput = z.object({
+  slug: ThreadSlug,
+  peerId: PeerId,
+  instructions: z.string().trim().min(1).max(20_000),
+  includeContext: z.boolean().optional(),
+  waitForCompletion: z.boolean().optional(),
+}).strict()
+export type ThreadHandoffInput = z.infer<typeof ThreadHandoffInput>
+
+export const ThreadHandoffResult = z.object({
+  id: z.string(),
+  peer: z.object({ id: PeerId, name: z.string() }),
+  slug: ThreadSlug,
+  handle: z.string().optional(),
+  project: z.string(),
+  waiting: z.boolean(),
+})
+export type ThreadHandoffResult = z.infer<typeof ThreadHandoffResult>
+
+export const RemoteHandoffState = z.enum(["running", "needs_input", "done", "archived", "error"])
+export type RemoteHandoffState = z.infer<typeof RemoteHandoffState>
+
+/** Stored on the destination child's session row so it knows where it came from and where to push completion. */
+export const RemoteHandoffOrigin = z.object({
+  handoffId: z.string(),
+  peerId: PeerId,
+  peerName: z.string(),
+  parentSlug: ThreadSlug,
+  parentHandle: z.string().optional(),
+  parentTitle: z.string(),
+  parentProjectName: z.string(),
+  identities: z.array(z.string()).default([]),
+  at: z.string(),
+})
+export type RemoteHandoffOrigin = z.infer<typeof RemoteHandoffOrigin>
+
+export function parseHandoffOrigin(raw: unknown): RemoteHandoffOrigin | undefined {
+  if (typeof raw !== "string" || !raw) return undefined
+  try {
+    const parsed = RemoteHandoffOrigin.safeParse(JSON.parse(raw))
+    return parsed.success ? parsed.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Normalize a machine name for matching: case-insensitive, `.local` and any domain suffix stripped. */
+export function peerNameKey(name: string): string {
+  return name.trim().toLowerCase().replace(/\.local$/, "").split(".")[0] ?? ""
+}
+
+/** The paired machine a worker's `machine:` names, matched loosely by normalized host name. */
+export function peerNamed<T extends { name: string }>(peers: readonly T[], name: string): T | undefined {
+  const target = peerNameKey(name)
+  if (!target) return undefined
+  return peers.find((peer) => peerNameKey(peer.name) === target)
+}
+
+/** One-time worker-only note prepended to the next follow-up when a machine was paired mid-thread. */
+const PEERS_AVAILABLE_HEAD = "⟦ntwine⟧ Paired machine"
+const PEERS_AVAILABLE_TAIL = "the user's card offers Move or Send."
+
+export function peersAvailableNote(selfName: string, peers: readonly string[]): string | undefined {
+  if (peers.length === 0) return undefined
+  const names = peers.map((name) => `\`${name}\``).join(", ")
+  const plural = peers.length === 1 ? "is" : "are"
+  const noun = peers.length === 1 ? "machine" : "machines"
+  return (
+    `${PEERS_AVAILABLE_HEAD}${peers.length === 1 ? "" : "s"} now available: ${names} (this machine is \`${selfName}\`). ` +
+    `Whenever any automatable work belongs on ${peers.length === 1 ? "that" : "a paired"} ${noun}, rest on an \`\`\`awaiting fence ` +
+    `with \`machine: <name>\` (whole-thread move) or \`machine: <name>\` + \`handoff:\` (scoped subset) — ${PEERS_AVAILABLE_TAIL}`
+  )
+}
+
+/** Display projection: strip the one-time paired-machine availability note prepended for the worker. */
+export function stripPeersAvailableNote(text: string): string {
+  if (!text.startsWith(PEERS_AVAILABLE_HEAD)) return text
+  const end = text.indexOf("\n\n")
+  if (end < 0) return text
+  if (!text.slice(0, end).endsWith(PEERS_AVAILABLE_TAIL)) return text
+  return text.slice(end).replace(/^\n+/, "")
+}
+
+/**
  * What a move would do, checked on both machines before anything changes. `refusal` set means it
  * cannot run now, and says why in the human's words.
  */

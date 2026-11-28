@@ -6,19 +6,32 @@ import { Readable } from "node:stream"
 import { hostname, networkInterfaces, tmpdir } from "node:os"
 import { basename, isAbsolute, join, resolve } from "node:path"
 import {
+  Backend,
+  parseHandoffOrigin,
+  remoteSpinoffContext,
+  Settings,
+  spinoffChildPrompt,
+  spinoffNameSource,
+  threadHandle,
   type PeerListener,
   type PeerPairCode,
   type PeerPingResult,
   type PeersState,
   type PeerView,
+  type RemoteHandoffOrigin,
+  type RemoteHandoffState,
+  type ThreadHandoffPreview,
+  type ThreadHandoffResult,
   type ThreadMovePreview,
   type ThreadMoveResult,
   type ThreadMoveStamp,
 } from "@ntwine/shared"
 import type { AppContext } from "./context.ts"
 import { recordAudit, withRequestOrigin, type AuditLog, type RequestOrigin } from "./audit.ts"
+import { hasHumanSteps, heldQuestionRows, registeredDoneFence } from "./board.ts"
 import { discoverTranscriptDir } from "./discover.ts"
 import { editedFilesOf } from "./edited-files.ts"
+import { isHomeWorkspace } from "./home-workspace.ts"
 import { log } from "./logging.ts"
 import {
   ENVELOPE_HEADER_BYTES,
@@ -49,7 +62,7 @@ import {
   type PeerStore,
 } from "./peer-store.ts"
 import { cwdSlug, workDirOf } from "./project.ts"
-import { isHeldRow, type SessionRow } from "./storage.ts"
+import { isHeldRow, type SessionRow, type ThreadSpinoffRow } from "./storage.ts"
 import { restingBlock, type RestingBlock } from "./thread-hibernation.ts"
 import { leadingCd, newestTranscriptCwd, resolveThreadWorkingDir } from "./thread-cwd.ts"
 import { BundleError, unpackBundle } from "./thread-bundle.ts"
@@ -73,7 +86,7 @@ import {
   type MoveGit,
 } from "./thread-move.ts"
 import { readThreadTranscript } from "./transcript.ts"
-import { enqueueMoveArrivalWake } from "./scheduler.ts"
+import { enqueueMoveArrivalWake, enqueueRemoteHandoffWake } from "./scheduler.ts"
 import { restoreWip, revertMovedPaths, snapshotWip, threadCheckout, writeWipBundle } from "./thread-wip.ts"
 
 // MOVING A THREAD BETWEEN TWO PAIRED MACHINES — the machine-level service (plans/thread-handoff.md).
@@ -110,6 +123,24 @@ export interface PeerServiceDeps {
   codexHome?: string
   /** Start the network listener when the saved setting says so. Off in tests unless asked. */
   startListener?: boolean
+  /** Fired whenever peers or the network listener change so every open tab refreshes its peer list. */
+  onPeersChanged?: () => void
+}
+
+export type HandoffRequest = {
+  slug: string
+  peerId: string
+  instructions: string
+  includeContext?: boolean
+  waitForCompletion?: boolean
+  parentHandle?: string
+  parentDigest?: { request?: string; handoff?: string }
+}
+
+export type RemoteHandoffUpdate = {
+  state: RemoteHandoffState
+  handle?: string
+  summary?: string
 }
 
 export interface PeerService {
@@ -122,6 +153,16 @@ export interface PeerService {
   ping(id: string): Promise<PeerPingResult>
   preview(ctx: AppContext, slug: string, peerId: string): Promise<ThreadMovePreview>
   move(ctx: AppContext, slug: string, peerId: string): Promise<ThreadMoveResult>
+  /** Preview a scoped cross-machine handoff (Remote Spinoff): resolves destination project (or Home). */
+  previewHandoff(ctx: AppContext, slug: string, peerId: string): Promise<ThreadHandoffPreview>
+  /** Dispatch a focused subset of work to a paired machine while keeping the parent thread alive here. */
+  handoff(ctx: AppContext, input: HandoffRequest): Promise<ThreadHandoffResult>
+  /** Poll a paired machine for a waiting remote spinoff's live state (NAT-proof fallback). */
+  pollHandoffStatus(ctx: AppContext, spinoff: ThreadSpinoffRow): Promise<RemoteHandoffUpdate | undefined>
+  /** Best-effort push from destination to origin when a remote spinoff child reaches a terminal state. */
+  pushHandoffUpdate(peerId: string, payload: { handoffId: string; parentSlug: string; identities: string[]; state: RemoteHandoffState; handle?: string; summary?: string }): Promise<boolean>
+  /** Apply a polled or pushed remote spinoff update on the origin machine, waking the parent on completion. */
+  applyRemoteHandoffUpdate(ctx: AppContext, spinoff: ThreadSpinoffRow, update: RemoteHandoffUpdate): void
   /** Take back a thread this machine moved away, from the machine holding it. */
   recall(ctx: AppContext, slug: string): Promise<ThreadMoveResult>
   /** Clear a move whose answer never came back, keeping the thread on this machine. */
@@ -341,7 +382,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   let listener: { server: Server; port: number } | undefined
   let listenerError: string | undefined
 
-  const audit = (action: "peerPair" | "peerUnpair" | "threadMoveOut" | "threadMoveIn", outcome: "ok" | "refused", fields: { error?: string; project?: { id: string | null; dir: string | null }; thread?: string; detail?: Record<string, unknown> }) =>
+  const audit = (action: "peerPair" | "peerUnpair" | "threadMoveOut" | "threadMoveIn" | "threadHandoffOut" | "threadHandoffIn", outcome: "ok" | "refused", fields: { error?: string; project?: { id: string | null; dir: string | null }; thread?: string; detail?: Record<string, unknown> }) =>
     recordAudit(deps.audit, () => ({
       action,
       outcome,
@@ -350,6 +391,14 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       ...(fields.thread ? { thread: fields.thread } : {}),
       ...(fields.detail ? { detail: fields.detail } : {}),
     }))
+
+  const notifyPeersChanged = () => {
+    try {
+      deps.onPeersChanged?.()
+    } catch {
+      // A subscriber error never breaks a peer mutation.
+    }
+  }
 
   const peerRef = (record: Pick<PeerRecord, "id" | "name">) => ({ id: record.id, name: record.name, fingerprint: peerFingerprint(record.id) })
 
@@ -446,6 +495,15 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       identityCache.set(entry.path, { at: Date.now(), ids })
       if (ids.some((id) => wanted.has(id))) return { id: entry.id, path: entry.path, name: entry.name ?? basename(entry.path) }
     }
+    return undefined
+  }
+
+  /** Match by git remote first; fall back to Home so scoped handoffs work for Home, gitless, or multi-repo tasks. */
+  function projectForOrHome(identities: readonly string[]): { id: string; path: string; name: string; home: boolean } | undefined {
+    const matched = identities.length > 0 ? projectFor(identities) : undefined
+    if (matched) return { ...matched, home: isHomeWorkspace(matched.id) }
+    const homeEntry = deps.workspaces().find((entry) => isHomeWorkspace(entry.id) && !entry.stale && existsSync(entry.path))
+    if (homeEntry) return { id: homeEntry.id, path: homeEntry.path, name: homeEntry.name ?? "Home", home: true }
     return undefined
   }
 
@@ -708,6 +766,185 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     setMovedTo(ctx.storage.scope, slug, null)
     audit("threadMoveOut", "refused", { project: { id: ctx.project.id, dir: workDirOf(ctx.project) }, thread: slug, error: "kept on this machine after an unconfirmed move", detail: { peer: { id: stamp.peerId, name: stamp.peerName }, moveId: stamp.moveId } })
     void ctx.board.rebuild().catch(() => {})
+  }
+
+  // ---- scoped cross-machine handoff (Remote Spinoff) ----
+
+  function handoffIdentities(ctx: AppContext): string[] {
+    return isHomeWorkspace(ctx.project.id) ? [] : remoteIdentities(workDirOf(ctx.project))
+  }
+
+  function localHandoffRefusal(ctx: AppContext, row: SessionRow | undefined): string | undefined {
+    if (!row) return "No such thread in this project"
+    const away = blocked(ctx.project.id, row)
+    if (away) return away
+    if (isHeldRow(row)) return "Start this thread before sending a task from it"
+    return undefined
+  }
+
+  async function previewHandoff(ctx: AppContext, slug: string, peerId: string): Promise<ThreadHandoffPreview> {
+    const record = store.get(peerId)
+    if (!record) throw new Error("That machine is not paired with this one")
+    const out: ThreadHandoffPreview = { peer: { id: record.id, name: record.name } }
+    const row = ctx.storage.getSession(slug)
+    const refusal = localHandoffRefusal(ctx, row) ?? (record.url ? undefined : `No address is saved for ${record.name}. Add one in Settings → Other machines`)
+    if (refusal) return { ...out, refusal }
+    const identities = handoffIdentities(ctx)
+    try {
+      const prepared = await call(record, "prepare-handoff", { identities, projectName: ctx.project.name }) as { project: string; dir: string; home?: boolean }
+      out.destination = { project: prepared.project, dir: prepared.dir, ...(prepared.home ? { home: true } : {}) }
+    } catch (error) {
+      if (error instanceof PeerUnreachable) out.unreachable = error.message
+      else out.refusal = error instanceof Error ? error.message : String(error)
+    }
+    return out
+  }
+
+  async function handoff(ctx: AppContext, input: HandoffRequest): Promise<ThreadHandoffResult> {
+    const record = requirePeer(input.peerId)
+    const row = ctx.storage.getSession(input.slug)
+    const refusal = localHandoffRefusal(ctx, row)
+    if (refusal || !row) throw new Error(refusal ?? "No such thread in this project")
+    const instructions = input.instructions.trim()
+    if (!instructions) throw new Error("Instructions are required")
+    const handoffId = `spn_${randomBytes(8).toString("hex")}`
+    const waiting = input.waitForCompletion !== false
+    const identities = handoffIdentities(ctx)
+    const auditProject = { id: ctx.project.id, dir: workDirOf(ctx.project) }
+    try {
+      const created = await call(
+        record,
+        "spinoff",
+        {
+          handoffId,
+          identities,
+          parent: {
+            slug: row.slug,
+            ...(input.parentHandle ? { handle: input.parentHandle } : {}),
+            title: row.title || row.slug,
+            projectName: ctx.project.name,
+          },
+          instructions,
+          waiting,
+          ...(input.includeContext !== false && input.parentDigest ? { digest: input.parentDigest } : {}),
+          ...(row.backend ? { backend: row.backend } : {}),
+          ...(row.model ? { model: row.model } : {}),
+          ...(row.effort ? { effort: row.effort } : {}),
+        },
+        { timeoutMs: 60_000, acts: true },
+      ) as { slug: string; handle?: string; project: string }
+      ctx.storage.insertRemoteSpinoff({
+        id: handoffId,
+        parentSlug: row.slug,
+        instructions,
+        createdAtMs: Date.now(),
+        childSlug: created.slug,
+        peerId: record.id,
+        peerName: record.name,
+        remoteProject: created.project,
+        ...(created.handle ? { remoteHandle: created.handle } : {}),
+        waiting,
+      })
+      ctx.board.refresh()
+      void ctx.board.rebuild().catch(() => {})
+      ctx.transcriptChange.emit([row.slug])
+      audit("threadHandoffOut", "ok", {
+        project: auditProject,
+        thread: row.slug,
+        detail: { peer: peerRef(record), handoffId, remoteSlug: created.slug, remoteProject: created.project, waiting },
+      })
+      return {
+        id: handoffId,
+        peer: { id: record.id, name: record.name },
+        slug: created.slug,
+        ...(created.handle ? { handle: created.handle } : {}),
+        project: created.project,
+        waiting,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      audit("threadHandoffOut", "refused", { project: auditProject, thread: row.slug, error: message, detail: { peer: peerRef(record), handoffId } })
+      throw new Error(message)
+    }
+  }
+
+  function applyRemoteHandoffUpdate(ctx: AppContext, spinoff: ThreadSpinoffRow, update: RemoteHandoffUpdate): void {
+    const nowMs = Date.now()
+    const terminal = update.state === "done" || update.state === "archived" || update.state === "error"
+    const changedState = spinoff.remote_state !== update.state || (update.handle && spinoff.remote_handle !== update.handle)
+    ctx.storage.updateRemoteSpinoff(spinoff.id, {
+      remoteState: update.state,
+      ...(update.handle ? { remoteHandle: update.handle } : {}),
+      remoteCheckedAt: nowMs,
+      ...(terminal ? {
+        remoteWaiting: false,
+        remoteSettledAt: nowMs,
+        ...(update.summary !== undefined ? { remoteSummary: update.summary } : {}),
+      } : {}),
+    })
+    if (terminal && spinoff.remote_waiting === 1) {
+      const parent = ctx.storage.getSession(spinoff.parent_slug)
+      if (parent && parent.state !== "archived" && parent.archived !== 1 && !blocked(ctx.project.id, parent)) {
+        enqueueRemoteHandoffWake(ctx.storage, {
+          slug: parent.slug,
+          sessionId: parent.session_id,
+          handoffId: spinoff.id,
+          peerName: spinoff.peer_name ?? "paired machine",
+          remoteSlug: spinoff.child_slug ?? spinoff.id,
+          remoteHandle: update.handle ?? spinoff.remote_handle ?? undefined,
+          state: update.state,
+          summary: update.summary,
+          nowMs,
+        })
+        ctx.scheduler?.kick?.()
+      }
+      ctx.board.refresh()
+      void ctx.board.rebuild().catch(() => {})
+      ctx.transcriptChange.emit([spinoff.parent_slug])
+    } else if (changedState) {
+      ctx.board.refresh()
+      void ctx.board.rebuild().catch(() => {})
+    }
+  }
+
+  async function pollHandoffStatus(ctx: AppContext, spinoff: ThreadSpinoffRow): Promise<RemoteHandoffUpdate | undefined> {
+    if (!spinoff.peer_id || !spinoff.child_slug) return undefined
+    const record = store.get(spinoff.peer_id)
+    if (!record?.url) return undefined
+    try {
+      const result = await call(
+        record,
+        "handoff-status",
+        { handoffId: spinoff.id, slug: spinoff.child_slug, identities: handoffIdentities(ctx) },
+        { timeoutMs: 15_000 },
+      ) as { state?: unknown; handle?: unknown; summary?: unknown } | null
+      const state = typeof result?.state === "string" && ["running", "needs_input", "done", "archived", "error"].includes(result.state)
+        ? (result.state as RemoteHandoffState)
+        : undefined
+      if (!state) return undefined
+      return {
+        state,
+        ...(typeof result?.handle === "string" && result.handle ? { handle: result.handle } : {}),
+        ...(typeof result?.summary === "string" ? { summary: result.summary } : {}),
+      }
+    } catch {
+      ctx.storage.updateRemoteSpinoff(spinoff.id, { remoteCheckedAt: Date.now() })
+      return undefined
+    }
+  }
+
+  async function pushHandoffUpdate(
+    peerId: string,
+    payload: { handoffId: string; parentSlug: string; identities: string[]; state: RemoteHandoffState; handle?: string; summary?: string },
+  ): Promise<boolean> {
+    const record = store.get(peerId)
+    if (!record?.url) return false
+    try {
+      await call(record, "handoff-update", payload, { timeoutMs: 8_000 })
+      return true
+    } catch {
+      return false
+    }
   }
 
   function blocked(projectId: string, row: Pick<SessionRow, "slug" | "moved_to"> | undefined): string | undefined {
@@ -980,6 +1217,179 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     return {}
   }
 
+  // ---- the destination side of a scoped handoff (Remote Spinoff) ----
+
+  async function onPrepareHandoff(_peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
+    const project = projectForOrHome(identities)
+    if (!project) throw new Error(`${name} has no matching project or Home workspace open in ntwine`)
+    const ctx = await deps.openProject(project.id)
+    if (!ctx) throw new Error(`${name} could not open ${project.name}`)
+    return { project: project.name, dir: workDirOf(ctx.project), ...(project.home ? { home: true } : {}) }
+  }
+
+  async function onSpinoff(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    const handoffId = typeof args.handoffId === "string" ? args.handoffId.trim() : ""
+    const instructions = typeof args.instructions === "string" ? args.instructions.trim() : ""
+    const parent = args.parent && typeof args.parent === "object" ? args.parent as Record<string, unknown> : undefined
+    const parentSlug = typeof parent?.slug === "string" ? parent.slug.trim() : ""
+    const parentTitle = typeof parent?.title === "string" && parent.title.trim() ? parent.title.trim() : parentSlug
+    const parentHandle = typeof parent?.handle === "string" && parent.handle.trim() ? parent.handle.trim() : undefined
+    const parentProjectName = typeof parent?.projectName === "string" && parent.projectName.trim() ? parent.projectName.trim() : "project"
+    if (!handoffId || !instructions || !parentSlug) throw new Error("malformed spinoff request")
+    const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
+    const project = projectForOrHome(identities)
+    if (!project) throw new Error(`${name} has no matching project or Home workspace open in ntwine`)
+    const ctx = await deps.openProject(project.id)
+    if (!ctx) throw new Error(`${name} could not open ${project.name}`)
+    const auditProject = { id: ctx.project.id, dir: workDirOf(ctx.project) }
+
+    // Idempotent by handoffId: a retry of a lost response returns the thread already created.
+    for (const existing of ctx.storage.allSessions()) {
+      const origin = parseHandoffOrigin(existing.handoff_origin)
+      if (origin?.handoffId === handoffId && origin.peerId === peer.id) {
+        const existingHandle = threadHandle(existing.title ?? existing.slug) ?? existing.slug
+        return { slug: existing.slug, handle: existingHandle, project: ctx.project.name }
+      }
+    }
+
+    const digest = args.digest && typeof args.digest === "object" ? args.digest as { request?: unknown; handoff?: unknown } : undefined
+    const waiting = args.waiting !== false
+    const brief = remoteSpinoffContext({
+      fromMachine: peer.name,
+      parentSlug,
+      parentTitle,
+      ...(parentHandle ? { parentHandle } : {}),
+      parentProjectName,
+      waiting,
+      ...(typeof digest?.request === "string" && digest.request ? { request: digest.request } : {}),
+      ...(typeof digest?.handoff === "string" && digest.handoff ? { handoff: digest.handoff } : {}),
+    })
+    const prompt = spinoffChildPrompt({
+      parentSlug,
+      parentTitle,
+      ...(parentHandle ? { parentHandle } : {}),
+      instructions,
+      brief,
+    })
+    const backendParsed = Backend.safeParse(typeof args.backend === "string" ? args.backend : undefined)
+    const effortParsed = Settings.shape.effort.safeParse(typeof args.effort === "string" ? args.effort : undefined)
+    const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : undefined
+    const nameSource = spinoffNameSource({ instructions, brief })
+    let result: { slug: string; sessionId: string }
+    try {
+      result = await ctx.dispatcher.dispatch(
+        {
+          prompt,
+          ...(model ? { model } : {}),
+          ...(effortParsed.success && effortParsed.data !== undefined ? { effort: effortParsed.data } : {}),
+        },
+        { ...(backendParsed.success ? { backend: backendParsed.data } : {}), nameSource },
+      )
+    } catch {
+      // Fallback to destination defaults if the origin's backend/model isn't configured here.
+      result = await ctx.dispatcher.dispatch({ prompt }, { nameSource })
+    }
+    const origin: RemoteHandoffOrigin = {
+      handoffId,
+      peerId: peer.id,
+      peerName: peer.name,
+      parentSlug,
+      ...(parentHandle ? { parentHandle } : {}),
+      parentTitle,
+      parentProjectName,
+      identities,
+      at: new Date().toISOString(),
+    }
+    ctx.storage.setHandoffOrigin(result.slug, JSON.stringify(origin))
+    ctx.board.refresh()
+    void ctx.board.rebuild().catch(() => {})
+    const row = ctx.storage.getSession(result.slug)
+    const handle = (row?.title ? threadHandle(row.title) : undefined) ?? result.slug
+    audit("threadHandoffIn", "ok", {
+      project: auditProject,
+      thread: result.slug,
+      detail: { peer: peerRef(peer), handoffId, parentSlug, waiting },
+    })
+    return { slug: result.slug, handle, project: ctx.project.name }
+  }
+
+  async function findHandoffChild(peer: PeerRecord, handoffId: string, slug: string, identities: readonly string[]): Promise<{ ctx: AppContext; row: SessionRow } | undefined> {
+    const candidates: string[] = []
+    const primary = projectForOrHome(identities)
+    if (primary) candidates.push(primary.id)
+    for (const entry of deps.workspaces()) {
+      if (!entry.stale && !candidates.includes(entry.id)) candidates.push(entry.id)
+    }
+    for (const id of candidates) {
+      const ctx = await deps.openProject(id)
+      if (!ctx) continue
+      const row = ctx.storage.getSession(slug)
+      const origin = parseHandoffOrigin(row?.handoff_origin)
+      if (row && origin?.handoffId === handoffId && origin.peerId === peer.id) return { ctx, row }
+    }
+    return undefined
+  }
+
+  function summarizeHandoffChild(ctx: AppContext, row: SessionRow): RemoteHandoffUpdate {
+    const tele = ctx.tailer.get(row.slug)
+    const done = registeredDoneFence(ctx.storage.getThreadDone(row.slug), tele?.lastUserAt, tele?.lastToolCallAt, tele)
+    const handle = (row.title ? threadHandle(row.title) : undefined) ?? row.slug
+    const archived = row.state === "archived" || row.archived === 1
+    if (done) {
+      return { state: "done", handle, summary: done.body.trim() }
+    }
+    if (archived) {
+      const fallback = tele?.lastAssistant?.trim() || undefined
+      return { state: "archived", handle, ...(fallback ? { summary: fallback } : {}) }
+    }
+    const openQuestions = heldQuestionRows(ctx.storage.listThreadQuestions(row.slug, { openOnly: true }), tele).length
+    if (tele?.turn === "idle" && (openQuestions > 0 || hasHumanSteps(tele) || tele.pendingAsk || tele.pendingQuestion)) {
+      return { state: "needs_input", handle }
+    }
+    return { state: "running", handle }
+  }
+
+  async function onHandoffStatus(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    const handoffId = typeof args.handoffId === "string" ? args.handoffId : ""
+    const slug = typeof args.slug === "string" ? args.slug : ""
+    const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
+    if (!handoffId || !slug) throw new Error("malformed handoff-status request")
+    const found = await findHandoffChild(peer, handoffId, slug, identities)
+    if (!found) return { state: "archived" as const }
+    return summarizeHandoffChild(found.ctx, found.row)
+  }
+
+  async function onHandoffUpdate(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    const handoffId = typeof args.handoffId === "string" ? args.handoffId : ""
+    const parentSlug = typeof args.parentSlug === "string" ? args.parentSlug : ""
+    const state = typeof args.state === "string" && ["running", "needs_input", "done", "archived", "error"].includes(args.state)
+      ? (args.state as RemoteHandoffState)
+      : undefined
+    const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
+    if (!handoffId || !parentSlug || !state) throw new Error("malformed handoff-update request")
+    const candidates: string[] = []
+    const primary = projectForOrHome(identities)
+    if (primary) candidates.push(primary.id)
+    for (const entry of deps.workspaces()) {
+      if (!entry.stale && !candidates.includes(entry.id)) candidates.push(entry.id)
+    }
+    for (const id of candidates) {
+      const ctx = await deps.openProject(id)
+      if (!ctx) continue
+      const spinoff = ctx.storage.getSpinoff(handoffId)
+      if (spinoff && spinoff.peer_id === peer.id && spinoff.parent_slug === parentSlug) {
+        applyRemoteHandoffUpdate(ctx, spinoff, {
+          state,
+          ...(typeof args.handle === "string" && args.handle ? { handle: args.handle } : {}),
+          ...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+        })
+        return { ok: true }
+      }
+    }
+    return { ok: false }
+  }
+
   // ---- inbound ----
 
   let readingBodies = 0
@@ -1057,8 +1467,17 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           return reply({ ok: true, result: await onRecallDone(peer, args) })
         case "recall-abort":
           return reply({ ok: true, result: await onRecallAbort(peer, args) })
+        case "prepare-handoff":
+          return reply({ ok: true, result: await onPrepareHandoff(peer, args) })
+        case "spinoff":
+          return reply({ ok: true, result: await onSpinoff(peer, args) })
+        case "handoff-status":
+          return reply({ ok: true, result: await onHandoffStatus(peer, args) })
+        case "handoff-update":
+          return reply({ ok: true, result: await onHandoffUpdate(peer, args) })
         case "unpair":
           store.remove(peer.id)
+          notifyPeersChanged()
           audit("peerUnpair", "ok", { detail: { peer: peerRef(peer), by: "peer" } })
           return reply({ ok: true, result: {} })
         default:
@@ -1114,6 +1533,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       } catch { /* next */ }
     }
     const record = store.upsert({ name: hello.name, url, publicKey: hello.publicKey, pairedAt: new Date().toISOString() })
+    notifyPeersChanged()
     const welcome = JSON.stringify({ v: 1, name, publicKey: key.publicKey.toString("base64url"), nonce: randomBytes(16).toString("hex"), addresses: selfAddresses(store.listener(), name) } satisfies Hello)
     audit("peerPair", "ok", { detail: { peer: peerRef(record), role: "showed-code", address: url || null } })
     return new Response(JSON.stringify({ welcome, mac: pairMac(code, "response", parsed.hello as string, welcome) }), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } })
@@ -1235,6 +1655,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         throw new Error(`The machine at ${url} could not prove it showed that code`)
       }
       const record = store.upsert({ name: welcome.name, url, publicKey: welcome.publicKey, pairedAt: new Date().toISOString(), lastSeenAt: new Date().toISOString() })
+      notifyPeersChanged()
       audit("peerPair", "ok", { detail: { peer: peerRef(record), role: "entered-code", address: url } })
       return peerView(record)
     },
@@ -1244,11 +1665,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       // Tell the other machine, best effort: either way this one forgets it.
       if (record.url) await call(record, "unpair", {}, { timeoutMs: 5_000 }).catch(() => {})
       store.remove(id)
+      notifyPeersChanged()
       audit("peerUnpair", "ok", { detail: { peer: peerRef(record), by: "this machine" } })
     },
     setAddress: (id, url) => {
       const record = store.update(id, { url: normalizeUrl(url), lastError: undefined })
       if (!record) throw new Error("That machine is not paired with this one")
+      notifyPeersChanged()
       return peerView(record)
     },
     setListener: async (enabled, port) => {
@@ -1259,17 +1682,26 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         listenerError = undefined
         await stopListener()
       }
+      notifyPeersChanged()
       return { enabled, port: config.port, ...(enabled && listenerError ? { error: listenerError } : {}) }
     },
     ping: async (id) => {
       const record = requirePeer(id)
       const started = performance.now()
       const result = await call(record, "ping", {}, { timeoutMs: 10_000 }) as { name?: string }
-      if (typeof result?.name === "string" && result.name !== record.name) store.update(id, { name: result.name })
+      if (typeof result?.name === "string" && result.name !== record.name) {
+        store.update(id, { name: result.name })
+        notifyPeersChanged()
+      }
       return { name: typeof result?.name === "string" ? result.name : record.name, ms: Math.round(performance.now() - started) }
     },
     preview,
     move,
+    previewHandoff,
+    handoff,
+    pollHandoffStatus,
+    pushHandoffUpdate,
+    applyRemoteHandoffUpdate,
     recall,
     keepHere,
     blocked,

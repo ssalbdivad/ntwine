@@ -151,7 +151,13 @@ function rowsOf(db: Database, projectId: string, slug: string): Record<string, R
     out[table] = rows
       // A spinoff to ANOTHER project names a project the destination may not have; it would dangle.
       .filter((row) => table !== "thread_spinoff" || row.child_project_id == null || row.child_project_id === projectId)
-      .map(({ project_id: _project, ...rest }) => (table === "thread_spinoff" && rest.child_project_id === projectId ? { ...rest, child_project_id: null } : rest))
+      .map(({ project_id: _project, ...rest }) => {
+        if (table !== "thread_spinoff") return rest
+        const next: Record<string, unknown> = rest.child_project_id === projectId ? { ...rest, child_project_id: null } : { ...rest }
+        // Remote waiting does not re-arm on move (same rule as timers and command watches).
+        if (next.remote_waiting) next.remote_waiting = 0
+        return next
+      })
   }
   return out
 }

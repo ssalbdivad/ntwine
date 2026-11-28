@@ -687,6 +687,9 @@ export async function startServer(opts: StartOptions = {}): Promise<StartedServe
         audit: fileAuditLog(auditLogPathForStateDir(project.stateDir)),
         workspaces: () => listWorkspaces(),
         openProject,
+        onPeersChanged: () => {
+          for (const open of tenants.active()) open.ctx.bus.publish({ type: "peers-changed" })
+        },
       })
     } catch (error) {
       peerFailure = error instanceof Error ? error.message : String(error)

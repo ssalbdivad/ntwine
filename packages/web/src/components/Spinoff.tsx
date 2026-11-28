@@ -1,8 +1,9 @@
 import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { ArrowRight, Check, ChevronDown, ChevronRight, Loader2, Split } from "lucide-react"
+import { ArrowRight, Check, ChevronDown, ChevronRight, Loader2, Monitor, Split } from "lucide-react"
 import { useQuery } from "@tanstack/react-query"
-import { type ProjectCard, type SpinoffView, type ThreadView } from "@ntwine/shared"
+import { type PeerView, type ProjectCard, type SpinoffView, type ThreadView } from "@ntwine/shared"
 import { rpc } from "../api/rpc.ts"
+import { usePeersState } from "../api/peers.ts"
 import { projectsQueuesQuery } from "../lib/projectsQueuesRead.ts"
 import { useThreadApi, useThreadProjectDir } from "../api/threadApi.tsx"
 import { stepPick } from "../lib/crossProject.ts"
@@ -14,7 +15,9 @@ import { displayTitle, threadHandleOf } from "../groups.ts"
 import { useBoard } from "../hooks.ts"
 import { draftKey, useDraft } from "../lib/drafts.ts"
 import { transcriptMetaChevronClass } from "../lib/transcriptMetaLabels.ts"
-import { threadBySlug } from "../store.ts"
+import { showToast, threadBySlug } from "../store.ts"
+import { useMarkdownHtml } from "../lib/useMarkdown.ts"
+import { LinkedHtml } from "./LinkedHtml.tsx"
 import { ThreadHandleLink } from "./MentionLinks.tsx"
 import { ThreadSlugContext } from "./threadSlugContext.ts"
 import { ProjectSquare } from "./ProjectSquare.tsx"
@@ -100,19 +103,36 @@ function SpinoffDialog({ thread, open, onOpenChange }: { thread: ThreadView & { 
   // WHERE THE NEW THREAD STARTS (2026-09-30: "spinoff threads should be able to be created cross
   // project"). This thread's project unless the human picks another open one; undefined is "here".
   const open_ = useOpenProjects(open)
+  const peers = usePeersState({ enabled: open }).data?.peers ?? []
   const home = open_.find((p) => p.dir === projectDir)
   // The backburner's projects are not offered (AllQueues.tsx `deck`), though this thread's own still is.
   const projects = open_.filter((p) => !p.card.backburner || p.id === home?.id)
   const [targetId, setTargetId] = useState<string | undefined>(undefined)
-  const target = targetId && targetId !== home?.id ? projects.find((p) => p.id === targetId) : undefined
+  const [targetPeerId, setTargetPeerId] = useState<string | undefined>(undefined)
+  const [waitForCompletion, setWaitForCompletion] = useState(true)
+  const target = targetPeerId ? undefined : (targetId && targetId !== home?.id ? projects.find((p) => p.id === targetId) : undefined)
+  const targetPeer = targetPeerId ? peers.find((p) => p.id === targetPeerId) : undefined
   const routeOwnRow = useRouteOwnRow()
-  const route = home && projects.length > 1
-    ? <SpinoffProjectRoute from={home} projects={projects} current={target ?? home} disabled={pending} onPick={(p) => setTargetId(p.id)} />
+  const route = home && (projects.length > 1 || peers.length > 0)
+    ? (
+      <SpinoffProjectRoute
+        from={home}
+        projects={projects}
+        peers={peers}
+        current={target ?? home}
+        currentPeer={targetPeer}
+        disabled={pending}
+        onPick={(p) => { setTargetPeerId(undefined); setTargetId(p.id) }}
+        onPickPeer={(peer) => { setTargetId(undefined); setTargetPeerId(peer.id) }}
+      />
+    )
     : null
   useEffect(() => {
     if (!open) {
       setError(null)
       setTargetId(undefined)
+      setTargetPeerId(undefined)
+      setWaitForCompletion(true)
     }
   }, [open])
 
@@ -131,6 +151,7 @@ function SpinoffDialog({ thread, open, onOpenChange }: { thread: ThreadView & { 
       if (!next) return
       event.preventDefault()
       event.stopPropagation()
+      setTargetPeerId(undefined)
       setTargetId(next.id)
     }
     document.addEventListener("keydown", onKeyDown, true)
@@ -142,7 +163,15 @@ function SpinoffDialog({ thread, open, onOpenChange }: { thread: ThreadView & { 
     if (!text || pending) return
     setPending(true)
     setError(null)
-    api.spinoff({ slug: thread.id, sessionId: thread.sessionId, instructions: text, ...(target ? { project: target.id } : {}) })
+    const run = targetPeer
+      ? api.threadRemoteSpinoff({ slug: thread.id, peerId: targetPeer.id, instructions: text, includeContext: true, waitForCompletion }).then((result) => {
+        const targetHandle = result.handle ? `@${result.handle}` : `@${result.slug}`
+        showToast(`Sent to ${result.peer.name}`, {
+          detail: result.waiting ? `Started ${targetHandle} in ${result.project}. Waiting for it to finish.` : `Started ${targetHandle} in ${result.project}.`,
+        })
+      })
+      : api.spinoff({ slug: thread.id, sessionId: thread.sessionId, instructions: text, ...(target ? { project: target.id } : {}) })
+    run
       .then(() => {
         clearInstructions()
         onOpenChange(false)
@@ -181,7 +210,7 @@ function SpinoffDialog({ thread, open, onOpenChange }: { thread: ThreadView & { 
             className="button-outline flex items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-[12px] font-medium text-bg outline-none transition-opacity hover:opacity-90 disabled:opacity-45"
           >
             {pending && <Loader2 size={12} className="animate-spin" />}
-            Spinoff
+            {targetPeer ? `Send to ${targetPeer.name}` : "Spinoff"}
           </button>
         </>
       }
@@ -199,15 +228,28 @@ function SpinoffDialog({ thread, open, onOpenChange }: { thread: ThreadView & { 
             }
           }}
           rows={3}
-          placeholder="What should the new thread do?"
+          placeholder={targetPeer ? `What should ${targetPeer.name} handle?` : "What should the new thread do?"}
           aria-label="What the new thread should do"
           data-1p-ignore
           className={`w-full resize-none ${BLOCK_RADIUS} border border-border bg-bg px-3 py-2 text-[13px] leading-5 text-fg outline-none transition-colors placeholder:text-muted focus:border-accent`}
         />
         <TextareaCodeFences value={instructions} />
+        {targetPeer ? (
+          <label className="mt-1 flex cursor-pointer items-center gap-2 text-[12px] text-muted select-none">
+            <input
+              type="checkbox"
+              checked={waitForCompletion}
+              onChange={(event) => setWaitForCompletion(event.target.checked)}
+              disabled={pending}
+              className="accent-fg"
+              data-spinoff-peer-wait
+            />
+            <span>Wait here and wake this thread when {targetPeer.name} finishes</span>
+          </label>
+        ) : null}
         {error
           ? <p role="alert" className="text-[11px] leading-4 text-danger">{error}</p>
-          : <p className="text-[11px] leading-4 text-muted-60">{target ? `It starts in ${target.name}, with this thread's context.` : "It starts with this thread's context."}</p>}
+          : <p className="text-[11px] leading-4 text-muted-60">{targetPeer ? `Starts a focused thread on ${targetPeer.name}; this thread stays alive here.` : target ? `It starts in ${target.name}, with this thread's context.` : "It starts with this thread's context."}</p>}
         {routeOwnRow && route && <div className="flex pt-1.5">{route}</div>}
       </div>
     </Dialog>
@@ -292,25 +334,30 @@ function SpinoffProjectRoute({ from, ...picker }: { from: OpenProject } & Parame
   )
 }
 
-function SpinoffProjectPicker({ projects, current, disabled, onPick }: {
+type SpinoffProjectPickerProps = {
   projects: OpenProject[]
+  peers: readonly PeerView[]
   current: OpenProject
+  currentPeer?: PeerView
   disabled: boolean
   onPick: (project: OpenProject) => void
-}) {
+  onPickPeer: (peer: PeerView) => void
+}
+
+function SpinoffProjectPicker({ projects, peers, current, currentPeer, disabled, onPick, onPickPeer }: SpinoffProjectPickerProps) {
   return (
     <Menu>
       <MenuTrigger asChild>
         <button
           type="button"
           disabled={disabled}
-          data-spinoff-project={current.slug}
-          aria-label={`The new thread starts in ${current.name}. Choose a project`}
-          title={`The new thread starts in ${current.name} (${PROJECT_STEP_KEYS} in the field)`}
+          data-spinoff-project={currentPeer ? `peer:${currentPeer.name}` : current.slug}
+          aria-label={currentPeer ? `Send to ${currentPeer.name}. Choose a destination` : `The new thread starts in ${current.name}. Choose a project`}
+          title={currentPeer ? `Starts a focused thread on ${currentPeer.name}` : `The new thread starts in ${current.name} (${PROJECT_STEP_KEYS} in the field)`}
           className="button-outline flex min-w-0 shrink items-center gap-[5px] rounded-md px-2.5 py-1.5 text-[12px] text-muted outline-none transition-colors hover:bg-panel-2 hover:text-fg disabled:opacity-45 data-[state=open]:bg-panel-2 data-[state=open]:text-fg"
         >
-          <ProjectSquare project={current.card} size={12} />
-          <span className="min-w-0 truncate">{current.name}</span>
+          {currentPeer ? <Monitor size={12} aria-hidden className="shrink-0 text-fg/80" /> : <ProjectSquare project={current.card} size={12} />}
+          <span className="min-w-0 truncate">{currentPeer ? currentPeer.name : current.name}</span>
           <ChevronDown size={12} aria-hidden className="-ml-[3px] shrink-0 text-fg/65" />
         </button>
       </MenuTrigger>
@@ -319,10 +366,22 @@ function SpinoffProjectPicker({ projects, current, disabled, onPick }: {
         <div className="max-h-[min(60vh,420px)] overflow-y-auto">
           {projects.map((project) => (
             <MenuItem key={project.id} value={project.slug} onSelect={() => onPick(project)} icon={<ProjectSquare project={project.card} size={14} />}>
-              <span className={`min-w-0 flex-1 truncate ${project.id === current.id ? "text-fg" : ""}`}>{project.name}</span>
-              {project.id === current.id && <Check size={12} aria-label="Current" className="shrink-0 text-fg" />}
+              <span className={`min-w-0 flex-1 truncate ${!currentPeer && project.id === current.id ? "text-fg" : ""}`}>{project.name}</span>
+              {!currentPeer && project.id === current.id && <Check size={12} aria-label="Current" className="shrink-0 text-fg" />}
             </MenuItem>
           ))}
+          {peers.length > 0 && (
+            <>
+              <div className="my-1 border-t border-border" />
+              <div className="px-2.5 pb-1 pt-1 text-[10.5px] font-medium text-muted-55">Other machines</div>
+              {peers.map((peer) => (
+                <MenuItem key={peer.id} value={`peer:${peer.id}`} onSelect={() => onPickPeer(peer)} icon={<Monitor size={14} aria-hidden className="text-muted" />}>
+                  <span className={`min-w-0 flex-1 truncate ${currentPeer?.id === peer.id ? "text-fg" : ""}`}>{peer.name}</span>
+                  {currentPeer?.id === peer.id && <Check size={12} aria-label="Current" className="shrink-0 text-fg" />}
+                </MenuItem>
+              ))}
+            </>
+          )}
         </div>
       </MenuContent>
     </Menu>
@@ -440,19 +499,67 @@ export function SpinoffCard({ id, instructions, sourceId }: { id: string; instru
   const thread = useTranscriptThread()
   const edge = thread?.spinoffs?.find((o) => o.id === id)
   const state = spinoffCardState(edge, thread?.spinoffs !== undefined)
+  const [summaryOpen, setSummaryOpen] = useState(false)
+  const summaryId = useId()
+  const summaryHtml = useMarkdownHtml(edge?.remoteSummary ?? "")
+  const remoteLabel = edge?.peerName
+    ? (edge.remoteHandle ? `@${edge.remoteHandle}` : edge.childSlug ? `@${edge.childSlug}` : undefined)
+    : undefined
+  const remoteStatus = edge?.peerName
+    ? edge.remoteState === "done"
+      ? "done"
+      : edge.remoteState === "needs_input"
+      ? "needs input"
+      : edge.remoteState === "archived"
+      ? "archived"
+      : edge.remoteWaiting
+      ? "waiting"
+      : "sent"
+    : undefined
   return (
     <div data-ntwine-msg={sourceId} data-spinoff={id} data-spinoff-card="request" data-spinoff-state={state} className="self-end flex min-w-0 max-w-[85%] flex-col">
       <div className={CARD_SHELL}>
         <div className={HEADER_ROW}>
           <SpinoffMark size={14} className={HEADER_GLYPH} />
-          <span className="shrink-0">Spinoff</span>
-          {state === "started" ? (
-            <SpinoffEndLink slug={edge!.childSlug!} projectId={edge!.childProjectId} />
-          ) : state === "unstarted" ? (
-            <span data-spinoff-pending className="min-w-0 truncate text-muted-70">didn't start</span>
-          ) : null}
+          {edge?.peerName ? (
+            <>
+              <span className="shrink-0">Sent to {edge.peerName}</span>
+              {remoteLabel ? <span className="min-w-0 truncate font-medium text-fg">{remoteLabel}</span> : null}
+              {remoteStatus ? <span className="ml-auto shrink-0 text-[11.5px] text-muted-70">{remoteStatus}</span> : null}
+            </>
+          ) : (
+            <>
+              <span className="shrink-0">Spinoff</span>
+              {state === "started" ? (
+                <SpinoffEndLink slug={edge!.childSlug!} projectId={edge!.childProjectId} />
+              ) : state === "unstarted" ? (
+                <span data-spinoff-pending className="min-w-0 truncate text-muted-70">didn't start</span>
+              ) : null}
+            </>
+          )}
         </div>
         <p className={BODY}>{instructions}</p>
+        {edge?.peerName && edge.remoteSummary ? (
+          <div className="mt-2.5 border-t border-border/60 pt-2">
+            <button
+              type="button"
+              data-spinoff-remote-summary-toggle
+              aria-expanded={summaryOpen}
+              aria-controls={summaryId}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setSummaryOpen((v) => !v)}
+              className="group flex max-w-full min-w-0 items-baseline gap-1.5 rounded-sm text-left text-[13px] leading-5 text-muted outline-none transition-colors hover:text-fg focus-visible:ring-1 focus-visible:ring-focus-ink-60"
+            >
+              <span className="min-w-0 truncate">Result from {edge.peerName}</span>
+              <ChevronRight aria-hidden size={13} className={transcriptMetaChevronClass(summaryOpen)} />
+            </button>
+            {summaryOpen ? (
+              <div id={summaryId} data-spinoff-remote-summary className="card-md mt-2 border-l border-border/70 pl-3 text-muted">
+                <LinkedHtml className="md-body" html={summaryHtml} />
+              </div>
+            ) : <div id={summaryId} hidden />}
+          </div>
+        ) : null}
       </div>
     </div>
   )
@@ -470,7 +577,16 @@ export function SpinoffOriginCard({ instructions, context, sourceId }: { instruc
   // The disclosure names the parent as TEXT: a link inside the toggle would be a control inside a control,
   // and the header right above it already links the thread. A parent in another project is named by the
   // header alone.
-  const parentName = parentHandle ? `@${parentHandle}` : parent ? displayTitle(parent) : edge && !edge.parentProjectId ? edge.parentSlug : undefined
+  const origin = thread?.handoffOrigin
+  const parentName = parentHandle
+    ? `@${parentHandle}`
+    : parent
+    ? displayTitle(parent)
+    : edge && !edge.parentProjectId
+    ? edge.parentSlug
+    : origin
+    ? `${origin.parentHandle ? `@${origin.parentHandle}` : `@${origin.parentSlug}`} on ${origin.peerName}`
+    : undefined
   const [open, setOpen] = useState(false)
   const contextId = useId()
   return (
@@ -482,6 +598,12 @@ export function SpinoffOriginCard({ instructions, context, sourceId }: { instruc
             <>
               <span className="shrink-0">Spinoff of</span>
               <SpinoffEndLink slug={edge.parentSlug} projectId={edge.parentProjectId} />
+            </>
+          ) : origin ? (
+            <>
+              <span className="shrink-0">Sent from</span>
+              <span className="min-w-0 truncate font-medium text-fg">{origin.parentHandle ? `@${origin.parentHandle}` : `@${origin.parentSlug}`}</span>
+              <span className="shrink-0">on {origin.peerName}</span>
             </>
           ) : (
             <span className="shrink-0">Spinoff</span>
