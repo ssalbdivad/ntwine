@@ -833,7 +833,8 @@ const DONE = {
           "THE CARD, as markdown, read at a glance — keep it SHORT. At most one sentence, then one " +
           "ONE-LINE bullet per deliverable (no sub-bullets), each opening with a bolded verb phrase naming what shipped and where. Backtick every path, identifier and " +
           "command, and make file references real links. It is a LEDGER, not a summary: reasoning, " +
-          "caveats and anything the user must do belong in your final message instead, because a " +
+          "caveats and any next steps for the user belong in your final message instead — always include " +
+          "next steps for the user there if there are any — because a " +
           "sentence that would read the same in both places belongs in exactly one of them. A bullet " +
           "that names a result without giving it (\"Answered the question\") is not a ledger line: the " +
           "answer goes in your final message, in full. Nothing " +

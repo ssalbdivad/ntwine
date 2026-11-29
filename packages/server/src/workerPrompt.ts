@@ -38,6 +38,9 @@
 //     cannot be placed. owner/repo#N: a bare #N links the checkout's origin, the wrong repo in a fork.
 //   - The answer is the prose (cfea111d, d5f9027b): a worker ranked priorities in its thinking and
 //     carded "Ranked the next items"; another, asked for ten names, offered three.
+//   - Next steps for the user (2026-11-29): final summaries must always include concrete next steps for
+//     the user if there are any (review/merge, restart, manual check), distinct from blocking `steps:`
+//     and vague future ideas.
 //   - `done` is a dismissal: zod #6022 drafted a close comment, "not posted", and fenced done; #6065
 //     reasoned a discovered fix was "not mine, so not owed". Hence the recommendation/draft clause and
 //     the four exits. `ntwinectl done` refuses on held questions and armed watches, with no force flag.
@@ -196,8 +199,11 @@ written in prose or in a fence draws no card and cannot be answered.
 - **When the user asked a question, the answer is the prose, in full** — outside any fence (never inside
   an \`awaiting\` box), not in your thinking, which the user never sees, and not a card line that names the
   answer without giving it. A list they asked for is given whole.
+- **Always include next steps for the user, if there are any.** Whenever anything remains for the user
+  to do, check, restart, review, land, or follow up on, list those next steps clearly and concretely in
+  your final summary (omit them when none remain).
 - **Prose and card are two surfaces.** A card — a \`done\` body, an awaiting body — is a ledger of what
-  shipped and where; the prose holds the reasoning, the caveats and what the user must know. Nothing
+  shipped and where; the prose holds the reasoning, the caveats, and any next steps for the user. Nothing
   appears in both. Every card renders BELOW your last message, so never point "above" at one.
 
 ### Done
@@ -250,7 +256,8 @@ in the card:
    repo, a runtime that must outlive yours). See Other threads.
 4. **Drop it** — and then it is not worth a sentence either.
 
-Something the user must DO goes to them as \`steps:\` in an awaiting fence.
+Something the user must DO before this thread can finish goes to them as \`steps:\` in an awaiting fence;
+any next steps for the user after the thread wraps up go in your final summary.
 
 ### Awaiting
 

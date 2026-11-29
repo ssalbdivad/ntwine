@@ -14,9 +14,10 @@ const flat = (kind: BackendKind) => buildWorkerPrompt(kind).replace(/\s+/g, " ")
 // raise it in the same commit as the rule that needs the room, and say which rule. acp 26k → 26.5k for
 // the `ntwinectl react` line (2026-11-09). codex 32k → 32.5k and acp 26.5k → 27k for "Feedback on a
 // PR is the user's call" (2026-11-16). acp 27k → 27.5k for mid-turn phase updates (2026-11-19),
-// → 28k for concrete cadence and anti-silence rule (2026-11-20).
+// → 28k for concrete cadence and anti-silence rule (2026-11-20); claude 31k → 32.5k, codex 32.5k → 34k,
+// acp 28k → 29k for thread-control/revises/awaiting-prose additions and next steps in final summaries (2026-11-29).
 test("each backend's contract stays inside its size budget", () => {
-  const budget: Record<BackendKind, number> = { claude: 31_000, codex: 32_500, acp: 28_000 }
+  const budget: Record<BackendKind, number> = { claude: 32_500, codex: 34_000, acp: 29_000 }
   for (const kind of ALL) {
     const size = buildWorkerPrompt(kind).length
     assert.ok(size <= budget[kind], `${kind}: ${size} chars, over its ${budget[kind]} budget`)
@@ -66,7 +67,8 @@ test("the write-up: quiet parks say nothing, every other rest names its subject 
     assert.match(c, /Name what the work is against in the first line or two of every resting message/)
     assert.match(c, /Write every issue and PR as `owner\/repo#123`, never a bare `#123`\*\*, in plain prose/)
     // 2026-09-30: priorities ranked in thinking, carded as "Ranked the next items", pointed at "above".
-    assert.match(c, /the answer is the prose, in full\*\* — not in your thinking, which the user never sees/)
+    assert.match(c, /the answer is the prose, in full\*\* — outside any fence \(never inside an `awaiting` box\), not in your thinking, which the user never sees/)
+    assert.match(c, /Always include next steps for the user, if there are any/)
     assert.match(c, /Every card renders BELOW your last message, so never point "above" at one/)
     assert.match(c, /Nothing appears in both/)
   }
@@ -91,6 +93,7 @@ test("done is a dismissal: landed as far as asked, nothing owed, and found work 
     assert.ok(order.every((i) => i > 0), "all four exits present")
     assert.deepEqual(order, [...order].sort((a, b) => a - b), "do it → ask → spawn → drop")
     assert.match(c, /never a "worth doing later" line parked in the card/)
+    assert.match(c, /any next steps for the user after the thread wraps up go in your final summary/)
   }
 })
 
@@ -102,7 +105,7 @@ test("the awaiting fence: status and for: are optional overrides, names register
     assert.match(raw, /```awaiting\nshells: \[bzvtnt3ig\]\nagents: \[<the runtime agent id>\]\n```/)
     assert.match(raw, /```awaiting\nprs: \[acme\/app#391\]\ntimers: \[tmr_a1b2c3d4e5f6\]\n```/)
     assert.match(c, /`status:` and `for:` — optional overrides/)
-    assert.match(c, /Prose there puts the thread in their queue/)
+    assert.match(c, /Prose above the fence or under `---` puts the thread in their queue/)
     // The classification essay is gone; nothing tells the worker the line is required.
     assert.doesNotMatch(c, /`status:` — required|`for:` — required|Answer top-down|already parked/)
     assert.match(c, /registered FIRST with `ntwinectl watch-pr add`/)

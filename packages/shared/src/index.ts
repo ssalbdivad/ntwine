@@ -2669,7 +2669,7 @@ function signoffNudgeText(needsInput: boolean): string {
   "",
   "If the message you just wrote does NOT stand alone, fix that first, briefly. It has to be readable cold: the user has",
   "seen nothing since their own last message — the Goal, this reminder, a watcher wake all came from",
-  "ntwine — so anything you assumed they had followed, they have not.",
+  "ntwine — so anything you assumed they had followed, they have not. Always include any concrete next steps for the user if there are any.",
   ].join("\n")
 }
 
