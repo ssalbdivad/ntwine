@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
-import { Loader2 } from "lucide-react"
+import { Loader2, RefreshCw } from "lucide-react"
 import { peerNamed, type PeerView, type ThreadHandoffPreview, type ThreadHandoffResult, type ThreadMovePreview, type ThreadMoveResult, type ThreadView } from "@ntwine/shared"
 import { useThreadApi, useThreadProjectId } from "../api/threadApi.tsx"
 import { errorText, usePeersState } from "../api/peers.ts"
@@ -466,10 +466,61 @@ export function MovedThreadNotice({ thread }: { thread: ThreadView }) {
   )
 }
 
+type SyncedMachinesBarProps = {
+  thread: Pick<ThreadView, "syncedMachines"> | undefined
+  className?: string
+}
+
+function syncedMachinesTooltip(machines: NonNullable<ThreadView["syncedMachines"]>): string {
+  const active = machines.find((m) => m.active)
+  const names = machines.map((m) => m.name)
+  const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names.join(", ")
+  return `Synced across ${list}${active ? ` (active on ${active.name})` : ""}`
+}
+
+/** Slim strip directly below the thread header listing every computer a synced thread lives on,
+ *  highlighting the active/owning one. Always visible at every drawer/card/phone width (unlike a
+ *  drop-whole facts line) and renders nothing on non-synced threads. */
+export function SyncedMachinesBar({ thread, className = "px-4 sm:px-6" }: SyncedMachinesBarProps) {
+  const machines = thread?.syncedMachines
+  if (!machines || machines.length < 2) return null
+  return (
+    <div
+      data-synced-machines-bar
+      title={syncedMachinesTooltip(machines)}
+      className={`flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-border/60 bg-panel py-1.5 text-[11px] leading-tight ${className}`}
+    >
+      <span data-synced-label className="inline-flex shrink-0 items-baseline gap-[0.35em] text-muted-65">
+        <RefreshCw
+          aria-hidden
+          className="-mt-[1em] h-[0.95em] w-[0.95em] shrink-0 self-baseline translate-y-[calc(0.43em_-_0.5cap)] text-muted-60"
+        />
+        <span>Synced</span>
+      </span>
+      <span className="inline-flex flex-wrap items-baseline gap-1.5">
+        {machines.map((m) => (
+          <span
+            key={m.id}
+            data-synced-machine={m.name}
+            data-active={m.active ? "true" : undefined}
+            className={
+              m.active
+                ? "rounded-[4px] bg-accent/15 px-1.5 py-[1px] font-medium text-accent"
+                : "rounded-[4px] bg-fg/[0.06] px-1.5 py-[1px] text-muted-70"
+            }
+          >
+            {m.name}
+          </span>
+        ))}
+      </span>
+    </div>
+  )
+}
+
 /** "From desktop", on the facts line of a thread that arrived from another machine (moved or remote spinoff). */
 export function MovedFromFact({ thread, lead }: { thread: ThreadView; lead?: ReactNode }) {
   const now = useNowMs()
-  const stamp = thread.movedFrom
+  const stamp = thread.syncedMachines && thread.syncedMachines.length > 1 ? undefined : thread.movedFrom
   if (stamp) {
     const age = relativeAge(stamp.at, now)
     return (

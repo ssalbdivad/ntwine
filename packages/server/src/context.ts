@@ -1238,6 +1238,7 @@ function createContextUnchecked(opts: ContextOptions, resources: PartialContextR
     claudeBrokerDaemonAlive: claudeBroker ? (sessionId) => claudeBroker.isDaemonAlive(sessionId) : undefined,
     acpDaemonAlive: (sessionId) => acpBridge.isDaemonAlive(sessionId),
     remoteThreadActive: opts.peers ? (slug, sessionId) => opts.peers!.isRemoteThreadActive(slug, sessionId) : undefined,
+    syncedMachines: opts.peers ? (slug, sessionId, localActive) => opts.peers!.syncedMachinesFor(slug, sessionId, localActive) : undefined,
     claudeModels: peekClaudeModels,
   })
   resources.board = board

@@ -87,6 +87,7 @@ import { composerTerminalLine } from "../lib/threadTerminals.ts"
 import { TerminalCardArticle } from "./TerminalQueueCard.tsx"
 import type { ThreadProcess } from "../lib/threadProcesses.ts"
 import { ThreadCheckoutToken } from "./ThreadCheckoutToken.tsx"
+import { SyncedMachinesBar } from "./ThreadMove.tsx"
 import { Tooltip } from "./Tooltip.tsx"
 import { focusedCardKey, useFocusedCardKey } from "../lib/focusedCard.ts"
 import { autoHoldInQueue, autoHoldSentAt, clearHeldReply, noteHeldReply, setHeldInQueue, useAutoHolds, useHeldInQueue, useHeldReply, type HeldReply } from "../lib/queueHold.ts"
@@ -672,6 +673,7 @@ function CardArticle({
             thread, which still needs the hand-back. */}
         {!collapsed && (
         <div className="flex min-w-0 flex-col mb-[calc(-1*var(--queue-card-header-h,0px))]">
+        <SyncedMachinesBar thread={thread} className="px-5" />
         {/* A held thread has no conversation, handoff or process to show: what it will start with is the box
             below, and a to-do's starters above it. */}
         {thread.held !== undefined && thread.todoStarters && (

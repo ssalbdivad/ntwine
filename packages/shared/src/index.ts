@@ -2,7 +2,7 @@ import { parse as parseYaml } from "yaml"
 import { z } from "zod"
 import { InteractionLifecycle, InteractionOpaqueId, InteractionRevision, InteractionThreadSlug } from "./interactions.ts"
 import { ThreadSlug } from "./thread-slug.ts"
-import { PeerId, RemoteHandoffOrigin, RemoteHandoffState, ThreadMoveStamp } from "./thread-handoff.ts"
+import { PeerId, RemoteHandoffOrigin, RemoteHandoffState, ThreadMoveStamp, ThreadSyncMachine } from "./thread-handoff.ts"
 import { insideCodeFence } from "./code-fences.ts"
 import { ProjectSchedules, ThreadScheduleRef } from "./schedules.ts"
 import { formatDeadlineLeft, ThreadDeadlineView } from "./deadline.ts"
@@ -5342,6 +5342,10 @@ export const ThreadView = z.object({
   movedFrom: ThreadMoveStamp.optional(),
   /** Scoped cross-machine handoff (Remote Spinoff) origin, when this thread was dispatched by a paired peer. */
   handoffOrigin: RemoteHandoffOrigin.optional(),
+  // SYNCED MACHINES (peer-sync.ts): present only when this thread is synced with at least one paired
+  // machine. Lists every computer holding a synced copy (this machine + synced peers) and marks the
+  // currently active/owning one (`active: true`). Absent for non-synced threads; optional for older servers.
+  syncedMachines: z.array(ThreadSyncMachine).optional(),
   // Optional for snapshots from a server that predates link registration.
   links: z.array(ThreadLinkView).optional(),
   // Emoji either side pinned to the other's messages, keyed by sourceId (ThreadReactionView). Optional for

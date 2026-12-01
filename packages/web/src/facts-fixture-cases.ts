@@ -23,11 +23,27 @@ const status = {
   statusSince: minutesAgo(4),
 }
 
+const syncedLocal = {
+  syncedMachines: [
+    { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Davids-MacBook-Pro" },
+    { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "ssalb-desk", local: true, active: true },
+  ],
+}
+const syncedRemote = {
+  syncedMachines: [
+    { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Davids-MacBook-Pro", active: true },
+    { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "ssalb-desk", local: true },
+    { id: "cccccccccccccccccccccccccccccccc", name: "ssalb-xps" },
+  ],
+}
+
 export interface FactCase { id: string; title: string; extra: Partial<ThreadView> }
 
 export const FACT_CASES: FactCase[] = [
   { id: "time-only", title: "Time only", extra: {} },
   { id: "ctx", title: "Context", extra: { ...context } },
+  { id: "synced-local", title: "ArkType 3.0", extra: { ...context, ...syncedLocal } },
+  { id: "synced-remote", title: "Three-machine sync", extra: { ...context, ...syncedRemote } },
   { id: "ctx-goal", title: "Context and a goal loop", extra: { ...context, ...goal } as Partial<ThreadView> },
   { id: "checkout", title: "Context and a worktree", extra: { ...context, ...checkout } },
   { id: "spinoff", title: "A spinoff with context", extra: { ...context, ...spinoff("spinoff") } as Partial<ThreadView> },

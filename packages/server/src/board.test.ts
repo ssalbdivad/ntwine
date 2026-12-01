@@ -1570,6 +1570,27 @@ test("remoteThreadActive: a synced thread actively running on a peer stays runni
     assert.equal(stoppedBySlug.get(slug)!.needsYou, true, `${slug} enters Ready`)
   }
 
+  // syncedMachines passes `localActive = false` while running on a peer and attaches the list to ThreadView.
+  const calls: Array<{ slug: string; localActive: boolean }> = []
+  const withSynced = createBoard(project, storage, new Bus(), tailer, "rem-synced", {
+    ...localDead,
+    remoteThreadActive: (slug) => slug === "remote-acp",
+    syncedMachines: (slug, _sid, localActive) => {
+      calls.push({ slug, localActive })
+      if (slug !== "remote-acp") return undefined
+      return [
+        { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Davids-MacBook-Pro", active: !localActive },
+        { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "ssalb-desk", local: true, active: localActive },
+      ]
+    },
+  })
+  const syncedThread = withSynced.refresh().threads.find((t) => t.id === "remote-acp")!
+  assert.equal(calls.find((c) => c.slug === "remote-acp")?.localActive, false)
+  assert.deepEqual(syncedThread.syncedMachines, [
+    { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Davids-MacBook-Pro", active: true },
+    { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "ssalb-desk", local: true, active: false },
+  ])
+
   storage.close()
   rmSync(dir, { recursive: true, force: true })
 })

@@ -99,6 +99,31 @@ export type UpsertThreadSyncInput = {
   lastSyncedAtMs?: number
 }
 
+export type ThreadSyncPeerEntry = {
+  peerId: string
+  peerName: string
+}
+
+export type ThreadSyncOwnerEntry = {
+  ownerPeerId: string
+  ownerPeerName: string
+  ownerEpoch: number
+}
+
+export type ThreadSyncRef = {
+  slug: string
+  sessionId: string
+}
+
+export type RecordThreadSyncPeerInput = {
+  projectKey: string
+  slug: string
+  sessionId: string
+  peerId: string
+  peerName: string
+  syncedAtMs?: number
+}
+
 export type PeerSyncStore = {
   hashLocalFile(input: HashLocalFileInput): CachedFileDigest | undefined
   recordImportedFile(input: RecordImportedFileInput): CachedFileDigest | undefined
@@ -116,6 +141,18 @@ export type PeerSyncStore = {
   listRemoteActiveForProject(projectKey: string, ownerPeerId: string): ThreadSyncRecord[]
   /** Clear `remote_active` for every thread owned by `peerId` (e.g. on unpair or sync disable). */
   clearRemoteActiveForPeer(peerId: string): number
+  /** Record that `peerId` holds a synced copy of `(projectKey, slug, sessionId)`; returns true iff changed. */
+  recordThreadSyncPeer(input: RecordThreadSyncPeerInput): boolean
+  /** Reconcile the exact set of threads synced with `peerId` in one project; returns true iff changed. */
+  reconcileProjectPeerThreads(projectKey: string, peerId: string, peerName: string, threads: readonly ThreadSyncRef[]): boolean
+  /** List all threads known to be synced with `peerId` in one project. */
+  listProjectPeerThreads(projectKey: string, peerId: string): ThreadSyncRef[]
+  /** Remove all synced-peer links for `peerId` (e.g. on unpair or sync disable). */
+  clearPeerThreads(peerId: string): number
+  /** O(1) in-memory lookup of paired peers holding a synced copy of `(slug, sessionId)`. */
+  listSyncedPeers(slug: string, sessionId: string): readonly ThreadSyncPeerEntry[]
+  /** O(1) in-memory lookup of the current owner recorded for `(slug, sessionId)`. */
+  getThreadOwner(slug: string, sessionId: string): ThreadSyncOwnerEntry | undefined
   markPathNoteDelivered(projectKey: string, slug: string): void
   deleteThreadSync(projectKey: string, slug: string): void
   close(): void
@@ -148,6 +185,15 @@ type ThreadSyncRow = {
   partial_active: number
   remote_active: number
   last_synced_at_ms: number
+}
+
+type ThreadSyncPeerRow = {
+  project_key: string
+  slug: string
+  session_id: string
+  peer_id: string
+  peer_name: string
+  synced_at_ms: number
 }
 
 export function sha256Hex(data: Buffer | string): string {
@@ -226,6 +272,9 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
   }
   db.pragma("journal_mode = WAL")
   db.pragma("busy_timeout = 5000")
+  const hadPeerTable = Boolean(
+    db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'thread_sync_peer'").get(),
+  )
   db.exec(`
     CREATE TABLE IF NOT EXISTS file_cache (
       project_key    TEXT NOT NULL,
@@ -257,7 +306,24 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       last_synced_at_ms     INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (project_key, slug)
     );
+    CREATE TABLE IF NOT EXISTS thread_sync_peer (
+      project_key  TEXT NOT NULL,
+      slug         TEXT NOT NULL,
+      session_id   TEXT NOT NULL,
+      peer_id      TEXT NOT NULL,
+      peer_name    TEXT NOT NULL,
+      synced_at_ms INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (project_key, slug, peer_id)
+    );
   `)
+  if (!hadPeerTable) {
+    db.exec(`
+      INSERT OR IGNORE INTO thread_sync_peer (project_key, slug, session_id, peer_id, peer_name, synced_at_ms)
+      SELECT project_key, slug, session_id, synced_from_peer_id, synced_from_peer_name, last_synced_at_ms
+      FROM thread_sync
+      WHERE synced_from_peer_id IS NOT NULL AND synced_from_peer_name IS NOT NULL;
+    `)
+  }
   const threadCols = new Set(
     db.prepare<[], { name: string }>("PRAGMA table_info(thread_sync)").all().map((row) => row.name),
   )
@@ -294,8 +360,8 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
   const selThread = db.prepare<[string, string], ThreadSyncRow>(
     "SELECT * FROM thread_sync WHERE project_key = ? AND slug = ?",
   )
-  const listRemoteActiveAll = db.prepare<[], ThreadSyncRow>(
-    "SELECT * FROM thread_sync WHERE remote_active = 1",
+  const listThreadSyncAll = db.prepare<[], ThreadSyncRow>(
+    "SELECT * FROM thread_sync",
   )
   const listRemoteActiveByProjectOwner = db.prepare<[string, string], ThreadSyncRow>(
     "SELECT * FROM thread_sync WHERE project_key = ? AND owner_peer_id = ? AND remote_active = 1",
@@ -332,12 +398,43 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
   )
   const delThread = db.prepare("DELETE FROM thread_sync WHERE project_key = ? AND slug = ?")
 
-  // In-memory index of remote-active rows so board.ts can check liveness per row in O(1) without
-  // hitting SQLite or shelling out to git on every 1s overlay tick.
+  const listThreadPeersAll = db.prepare<[], ThreadSyncPeerRow>(
+    "SELECT * FROM thread_sync_peer",
+  )
+  const listThreadPeersByProjectPeer = db.prepare<[string, string], ThreadSyncPeerRow>(
+    "SELECT * FROM thread_sync_peer WHERE project_key = ? AND peer_id = ?",
+  )
+  const upsertThreadPeer = db.prepare(`
+    INSERT INTO thread_sync_peer (project_key, slug, session_id, peer_id, peer_name, synced_at_ms)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_key, slug, peer_id) DO UPDATE SET
+      session_id = excluded.session_id,
+      peer_name = excluded.peer_name,
+      synced_at_ms = excluded.synced_at_ms
+  `)
+  const delThreadPeerStmt = db.prepare(
+    "DELETE FROM thread_sync_peer WHERE project_key = ? AND slug = ? AND peer_id = ?",
+  )
+  const delThreadPeersByThreadStmt = db.prepare(
+    "DELETE FROM thread_sync_peer WHERE project_key = ? AND slug = ?",
+  )
+  const delThreadPeersByPeerStmt = db.prepare(
+    "DELETE FROM thread_sync_peer WHERE peer_id = ?",
+  )
+
+  // In-memory indexes so board.ts can read remote liveness, synced peers, and ownership per row in O(1)
+  // without hitting SQLite or shelling out to git on every 1s overlay tick.
   type ActiveEntry = { projectKey: string; slug: string; sessionId: string; ownerPeerId: string }
+  type OwnerRowEntry = { projectKey: string; slug: string; sessionId: string; ownerPeerId: string; ownerPeerName: string; ownerEpoch: number }
+  type PeerRowEntry = { projectKey: string; slug: string; sessionId: string; peerId: string; peerName: string }
   const remoteActiveByRow = new Map<string, ActiveEntry>()
   const remoteActiveCounts = new Map<string, number>()
+  const ownerByRow = new Map<string, OwnerRowEntry>()
+  const ownerBySession = new Map<string, ThreadSyncOwnerEntry>()
+  const peerEntryByRow = new Map<string, PeerRowEntry>()
+  const peersBySession = new Map<string, Map<string, ThreadSyncPeerEntry>>()
   const rowKey = (projectKey: string, slug: string) => `${projectKey}\u0000${slug}`
+  const peerRowKey = (projectKey: string, slug: string, peerId: string) => `${projectKey}\u0000${slug}\u0000${peerId}`
   const sessionKey = (slug: string, sessionId: string) => `${slug}\u0000${sessionId}`
   const trackRemoteActive = (projectKey: string, slug: string, next: ActiveEntry | undefined) => {
     const key = rowKey(projectKey, slug)
@@ -355,12 +452,74 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       remoteActiveCounts.set(sk, (remoteActiveCounts.get(sk) ?? 0) + 1)
     }
   }
-  for (const row of listRemoteActiveAll.all()) {
-    trackRemoteActive(row.project_key, row.slug, {
+  const trackOwner = (projectKey: string, slug: string, next: OwnerRowEntry | undefined) => {
+    const key = rowKey(projectKey, slug)
+    const prev = ownerByRow.get(key)
+    if (prev) {
+      ownerBySession.delete(sessionKey(prev.slug, prev.sessionId))
+      ownerByRow.delete(key)
+    }
+    if (next) {
+      ownerByRow.set(key, next)
+      ownerBySession.set(sessionKey(next.slug, next.sessionId), {
+        ownerPeerId: next.ownerPeerId,
+        ownerPeerName: next.ownerPeerName,
+        ownerEpoch: next.ownerEpoch,
+      })
+    }
+  }
+  const trackPeerEntry = (projectKey: string, slug: string, peerId: string, next: PeerRowEntry | undefined): boolean => {
+    const key = peerRowKey(projectKey, slug, peerId)
+    const prev = peerEntryByRow.get(key)
+    const unchanged = Boolean(
+      prev && next && prev.sessionId === next.sessionId && prev.peerName === next.peerName,
+    ) || (!prev && !next)
+    if (prev && !unchanged) {
+      const sk = sessionKey(prev.slug, prev.sessionId)
+      const bucket = peersBySession.get(sk)
+      if (bucket) {
+        bucket.delete(prev.peerId)
+        if (bucket.size === 0) peersBySession.delete(sk)
+      }
+      peerEntryByRow.delete(key)
+    }
+    if (next && !unchanged) {
+      peerEntryByRow.set(key, next)
+      const sk = sessionKey(next.slug, next.sessionId)
+      let bucket = peersBySession.get(sk)
+      if (!bucket) {
+        bucket = new Map()
+        peersBySession.set(sk, bucket)
+      }
+      bucket.set(next.peerId, { peerId: next.peerId, peerName: next.peerName })
+    }
+    return !unchanged
+  }
+  for (const row of listThreadSyncAll.all()) {
+    trackOwner(row.project_key, row.slug, {
       projectKey: row.project_key,
       slug: row.slug,
       sessionId: row.session_id,
       ownerPeerId: row.owner_peer_id,
+      ownerPeerName: row.owner_peer_name,
+      ownerEpoch: row.owner_epoch,
+    })
+    if (row.remote_active === 1) {
+      trackRemoteActive(row.project_key, row.slug, {
+        projectKey: row.project_key,
+        slug: row.slug,
+        sessionId: row.session_id,
+        ownerPeerId: row.owner_peer_id,
+      })
+    }
+  }
+  for (const row of listThreadPeersAll.all()) {
+    trackPeerEntry(row.project_key, row.slug, row.peer_id, {
+      projectKey: row.project_key,
+      slug: row.slug,
+      sessionId: row.session_id,
+      peerId: row.peer_id,
+      peerName: row.peer_name,
     })
   }
 
@@ -482,6 +641,14 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
         remoteActive ? 1 : 0,
         input.lastSyncedAtMs ?? Date.now(),
       )
+      trackOwner(input.projectKey, input.slug, {
+        projectKey: input.projectKey,
+        slug: input.slug,
+        sessionId: input.sessionId,
+        ownerPeerId: input.ownerPeerId,
+        ownerPeerName: input.ownerPeerName,
+        ownerEpoch: input.ownerEpoch,
+      })
       trackRemoteActive(
         input.projectKey,
         input.slug,
@@ -522,6 +689,61 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       return Number(res.changes)
     },
 
+    recordThreadSyncPeer: (input) => {
+      const now = input.syncedAtMs ?? Date.now()
+      const changed = trackPeerEntry(input.projectKey, input.slug, input.peerId, {
+        projectKey: input.projectKey,
+        slug: input.slug,
+        sessionId: input.sessionId,
+        peerId: input.peerId,
+        peerName: input.peerName,
+      })
+      upsertThreadPeer.run(input.projectKey, input.slug, input.sessionId, input.peerId, input.peerName, now)
+      return changed
+    },
+
+    reconcileProjectPeerThreads: (projectKey, peerId, peerName, threads) => {
+      const now = Date.now()
+      const existing = listThreadPeersByProjectPeer.all(projectKey, peerId)
+      const nextBySlug = new Map(threads.map((t) => [t.slug, t.sessionId]))
+      let changed = false
+      for (const row of existing) {
+        if (!nextBySlug.has(row.slug)) {
+          delThreadPeerStmt.run(projectKey, row.slug, peerId)
+          if (trackPeerEntry(projectKey, row.slug, peerId, undefined)) changed = true
+        }
+      }
+      for (const t of threads) {
+        if (trackPeerEntry(projectKey, t.slug, peerId, { projectKey, slug: t.slug, sessionId: t.sessionId, peerId, peerName })) {
+          changed = true
+        }
+        upsertThreadPeer.run(projectKey, t.slug, t.sessionId, peerId, peerName, now)
+      }
+      return changed
+    },
+
+    listProjectPeerThreads: (projectKey, peerId) =>
+      listThreadPeersByProjectPeer.all(projectKey, peerId).map((row) => ({ slug: row.slug, sessionId: row.session_id })),
+
+    clearPeerThreads: (peerId) => {
+      const res = delThreadPeersByPeerStmt.run(peerId)
+      const toClear: PeerRowEntry[] = []
+      for (const entry of peerEntryByRow.values()) {
+        if (entry.peerId === peerId) toClear.push(entry)
+      }
+      for (const entry of toClear) {
+        trackPeerEntry(entry.projectKey, entry.slug, entry.peerId, undefined)
+      }
+      return Number(res.changes)
+    },
+
+    listSyncedPeers: (slug, sessionId) => {
+      const bucket = peersBySession.get(sessionKey(slug, sessionId))
+      return bucket ? [...bucket.values()] : []
+    },
+
+    getThreadOwner: (slug, sessionId) => ownerBySession.get(sessionKey(slug, sessionId)),
+
     markPathNoteDelivered: (projectKey, slug) => {
       clearPathNote.run(projectKey, slug)
     },
@@ -529,7 +751,16 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
     deleteThreadSync: (projectKey, slug) => {
       delThread.run(projectKey, slug)
       delThreadFilesStmt.run(projectKey, slug)
+      delThreadPeersByThreadStmt.run(projectKey, slug)
       trackRemoteActive(projectKey, slug, undefined)
+      trackOwner(projectKey, slug, undefined)
+      const toClear: PeerRowEntry[] = []
+      for (const entry of peerEntryByRow.values()) {
+        if (entry.projectKey === projectKey && entry.slug === slug) toClear.push(entry)
+      }
+      for (const entry of toClear) {
+        trackPeerEntry(entry.projectKey, entry.slug, entry.peerId, undefined)
+      }
     },
 
     close: () => {

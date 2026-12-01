@@ -816,8 +816,8 @@ export function planSyncDiff(input: PlanSyncDiffInput): SyncProjectDiff {
     if (l.movedAway && !r.movedAway) continue
     if (r.movedAway && !l.movedAway) continue
 
-    // Identical rows and files: nothing to do.
-    if (l.rowHash === r.rowHash && l.filesDigest === r.filesDigest) continue
+    // Identical rows, files, and ownership: nothing to do.
+    if (l.rowHash === r.rowHash && l.filesDigest === r.filesDigest && l.ownerEpoch === r.ownerEpoch && l.ownerId === r.ownerId) continue
 
     // Active thread always wins over a resting copy; never overwrite an active thread.
     if (l.active && !r.active) {

@@ -4,7 +4,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AgentRow, AwaitingBackgroundCard, AwaitingWaitTable, awaitingBackgroundLabel, awaitingBackgroundSubject, restingOnSteps, showsRestingCard, stoppableShellIds } from "./AwaitingBackgroundCard.tsx"
-import { MovedFromFact } from "./ThreadMove.tsx"
+import { MovedFromFact, SyncedMachinesBar } from "./ThreadMove.tsx"
 import { CHILD_STALE_SHELL_TITLE } from "../lib/childOps.ts"
 import type { ThreadView } from "@ntwine/shared"
 
@@ -577,6 +577,33 @@ test("MovedFromFact renders From <peer> for a remote spinoff's handoffOrigin", (
   assert.match(html, /data-handoff-from/)
   assert.match(html, /From ssalb-desk/)
   assert.match(html, /Sent from @sync-setup on ssalb-desk/)
+})
+
+test("SyncedMachinesBar lists synced computer names, highlights the active one, and suppresses duplicate movedFrom", () => {
+  const syncedMachines = [
+    { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Davids-MacBook-Pro" },
+    { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "ssalb-desk", local: true, active: true },
+  ]
+  const html = renderToStaticMarkup(createElement(SyncedMachinesBar, {
+    thread: { syncedMachines },
+  }))
+  assert.match(html, /data-synced-machines-bar/)
+  assert.match(html, /data-synced-machine="Davids-MacBook-Pro"/)
+  assert.match(html, /data-synced-machine="ssalb-desk" data-active="true"/)
+  assert.match(html, /Synced across Davids-MacBook-Pro and ssalb-desk \(active on ssalb-desk\)/)
+
+  assert.equal(renderToStaticMarkup(createElement(SyncedMachinesBar, { thread: {} })), "")
+  assert.equal(
+    renderToStaticMarkup(createElement(MovedFromFact, {
+      thread: {
+        id: "synced-moved",
+        movedFrom: { peerId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", peerName: "Davids-MacBook-Pro", at: "2026-12-01T10:00:00.000Z", moveId: "m1" },
+        syncedMachines,
+      } as never,
+    })),
+    "",
+    "synced threads omit redundant movedFrom once syncedMachines is present",
+  )
 })
 
 // A resting card whose handoff/transcript passes the full fence `body` renders it untruncated instead of

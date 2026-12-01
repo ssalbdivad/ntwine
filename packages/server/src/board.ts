@@ -9,7 +9,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import watcher from "@parcel/watcher"
 import { parseTodoStarters, type TodoStarter } from "./todo-steps.ts"
-import type { BoardSnapshot, ClaudeModel, ThreadScheduleRef, ThreadTerminal, ThreadView, RuntimeState, ThreadRecurringPrompt, ProviderError } from "@ntwine/shared"
+import type { BoardSnapshot, ClaudeModel, ThreadScheduleRef, ThreadSyncMachine, ThreadTerminal, ThreadView, RuntimeState, ThreadRecurringPrompt, ProviderError } from "@ntwine/shared"
 import { AskedQuestionSchema, BoardDiffer, PermissionMode, SnoozeUntil, ThreadSlug, activeBandThread, awaitingStatus, awaitingStatusWritten, awaitingMachine, awaitingSteps, inWaitingBand, isActivelyRunning, isDirectSubAgent, needsInputRequired, parseHandoffOrigin, queueUrgency, questionAnswerMessage, terminalOutcome, threadQuestionDefaults, questionPassedOver, questionsCancelledWakeMessage, type AskedQuestion, type PermissionMode as PermissionModeValue, type QuestionAnswer, type QuestionDismissal, type RemoteHandoffState } from "@ntwine/shared"
 import type { Bus } from "./bus.ts"
 import { workDirOf, type Project } from "./project.ts"
@@ -2279,6 +2279,7 @@ function sessionThreadView(
   claudeBrokerDaemonAlive: ClaudeBrokerLivenessReader,
   acpDaemonAlive: AcpDaemonLivenessReader,
   remoteThreadActive: RemoteThreadActiveReader,
+  syncedMachinesReader: ThreadSyncedMachinesReader,
   // This thread's timers, watchers, watches, questions and completion — read once per build by the
   // caller for the whole project and looked up by slug here. See ThreadRegistries above for why.
   registries: ThreadRegistries,
@@ -2467,6 +2468,7 @@ function sessionThreadView(
     // row's own runtime, deriveNeedsYou's rest-gate, deriveAwaitingBackground — reads this one value.
     tele?.pendingQuestion,
   )
+  const syncedMachines = syncedMachinesReader(row.slug, row.session_id, !remoteActive && (runtime === "running" || runtime === "spawning"))
   const state = effectiveSessionState(row, registeredLegacyTerminal)
   const archived = state === "archived"
   const limitPause = resolveLimitPause(row, tele, nowMs)
@@ -2571,6 +2573,7 @@ function sessionThreadView(
     ...(movedStamp(row.moved_to) ? { movedTo: movedStamp(row.moved_to) } : {}),
     ...(movedStamp(row.moved_from) ? { movedFrom: movedStamp(row.moved_from) } : {}),
     ...(parseHandoffOrigin(row.handoff_origin) ? { handoffOrigin: parseHandoffOrigin(row.handoff_origin) } : {}),
+    ...(syncedMachines && syncedMachines.length > 0 ? { syncedMachines } : {}),
     links: (registries.links.get(row.slug) ?? []).map(threadLinkView),
     ...(registries.reactions.get(row.slug)?.length ? { reactions: threadReactionViews(registries.reactions.get(row.slug)!) } : {}),
     spinoffs: threadSpinoffs.map((o) => {
@@ -2843,6 +2846,7 @@ export type AcpDaemonLivenessReader = (sessionId: string) => boolean
 // Whether a synced peer machine currently owns and is actively running this thread (peer-sync.db).
 // Absent ⇒ false (never suppresses local crash detection).
 export type RemoteThreadActiveReader = (slug: string, sessionId: string) => boolean
+export type ThreadSyncedMachinesReader = (slug: string, sessionId: string, localActive: boolean) => ThreadSyncMachine[] | undefined
 
 export interface BoardManagerDeps {
   subscribe?: typeof watcher.subscribe
@@ -2851,6 +2855,7 @@ export interface BoardManagerDeps {
   claudeBrokerDaemonAlive?: ClaudeBrokerLivenessReader
   acpDaemonAlive?: AcpDaemonLivenessReader
   remoteThreadActive?: RemoteThreadActiveReader
+  syncedMachines?: ThreadSyncedMachinesReader
   /** The pinned Claude runtime's resolved catalogue, read synchronously per build (peekClaudeModels). */
   claudeModels?: () => readonly ClaudeModel[] | undefined
   // Every terminal thread not yet Done, grouped by the thread it was started from (thread-terminals.ts).
@@ -2902,6 +2907,7 @@ export function createBoard(
   const claudeBrokerDaemonAlive = deps.claudeBrokerDaemonAlive ?? (() => true)
   const acpDaemonAlive = deps.acpDaemonAlive ?? (() => true)
   const remoteThreadActive = deps.remoteThreadActive ?? (() => false)
+  const syncedMachinesReader = deps.syncedMachines ?? (() => undefined)
   const claudeModels = deps.claudeModels ?? (() => undefined)
   let cached: BoardSnapshot | null = null
   let parcelSub: watcher.AsyncSubscription | null = null
@@ -3095,6 +3101,7 @@ export function createBoard(
         claudeBrokerDaemonAlive,
         acpDaemonAlive,
         remoteThreadActive,
+        syncedMachinesReader,
         registries,
         github,
         issueBook,

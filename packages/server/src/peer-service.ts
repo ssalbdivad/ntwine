@@ -27,6 +27,7 @@ import {
   type ThreadMovePreview,
   type ThreadMoveResult,
   type ThreadMoveStamp,
+  type ThreadSyncMachine,
 } from "@ntwine/shared"
 import type { AppContext } from "./context.ts"
 import { recordAudit, withRequestOrigin, type AuditLog, type RequestOrigin } from "./audit.ts"
@@ -205,6 +206,8 @@ export interface PeerService {
   notifyChange(projectId?: string, slug?: string): void
   /** O(1) check: true while a paired peer currently owns and is actively running this synced thread. */
   isRemoteThreadActive(slug: string, sessionId: string): boolean
+  /** O(1) lookup: computers holding a synced copy of this thread (with the active/owning one marked), or undefined if not synced. */
+  syncedMachinesFor(slug: string, sessionId: string, localActive?: boolean): ThreadSyncMachine[] | undefined
   /**
    * Claim ownership before running a follow-up on a synced thread last active on another machine.
    * Takes over immediately when no agent is actively running there (open, resting, waiting, or stalled);
@@ -921,6 +924,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           pathNotePending: false,
           partialActive: false,
           lastSyncedAtMs: Date.now(),
+        })
+        syncStore.recordThreadSyncPeer({
+          projectKey: ws.key,
+          slug,
+          sessionId: row.session_id,
+          peerId: record.id,
+          peerName: record.name,
         })
         settleOriginForSyncedHandover(ctx.storage.scope, slug, { from: name, to: record.name, at: createdAt, moveId })
         const notes = [...(Array.isArray(handed.notes) ? handed.notes : []), ...revertOriginMovedPaths(git)]
@@ -1946,6 +1956,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     })
     if ("refused" in result) throw new Error(result.refused)
     if ("ok" in result) {
+      syncStore.recordThreadSyncPeer({
+        projectKey: ws.key,
+        slug: result.slug,
+        sessionId: manifest.thread.sessionId,
+        peerId: peer.id,
+        peerName: peer.name,
+      })
       try {
         ctx.board.refresh()
         void ctx.board.rebuild().catch(() => {})
@@ -2105,7 +2122,11 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
 
     try {
       const localWorkspaces = listSyncWorkspaces()
-      const descriptors = localWorkspaces.map((ws) => ({ identities: ws.identities, home: ws.home }))
+      const descriptors = localWorkspaces.map((ws) => ({
+        identities: ws.identities,
+        home: ws.home,
+        known: syncStore.listProjectPeerThreads(ws.key, record.id),
+      }))
       const remoteResp = await call(
         record,
         "sync-catalog",
@@ -2146,6 +2167,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         // change — e.g. when a peer's daemon dies mid-turn without writing new transcript bytes, so
         // `board.ts` drops the remote-active shield and surfaces the real stall instead of spinning.
         const remoteBySlug = new Map(remoteCatalog.threads.map((t) => [t.slug, t]))
+        const sharedThreads = new Map<string, string>()
+        for (const lt of localCatalog.threads) {
+          const rt = remoteBySlug.get(lt.slug)
+          if (rt && rt.sessionId === lt.sessionId && !lt.movedAway && !rt.movedAway) {
+            sharedThreads.set(lt.slug, lt.sessionId)
+          }
+        }
         let remoteActiveChanged = false
         for (const rt of remoteCatalog.threads) {
           if (rt.ownerId !== record.id && !rt.active) continue
@@ -2178,6 +2206,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           })
           tombstonesApplied += deleted.length
           if (deleted.length > 0) {
+            for (const slug of deleted) sharedThreads.delete(slug)
             ctx.board.refresh()
             void ctx.board.rebuild().catch(() => {})
           }
@@ -2198,7 +2227,11 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           try {
             const res = await pullSingleThread(record, ctx, ws, item.slug, item.metadataOnly)
             totalTransferredBytes += res.bytes
-            if (res.applied) pulledCount++
+            if (res.applied) {
+              pulledCount++
+              const row = ctx.storage.getSession(item.slug)
+              if (row && !movedStamp(row.moved_to)) sharedThreads.set(item.slug, row.session_id)
+            }
           } catch (error) {
             threadErrors++
             firstThreadError ??= `@${item.slug}: ${error instanceof Error ? error.message : String(error)}`
@@ -2211,12 +2244,26 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           try {
             const res = await pushSingleThread(record, ctx, ws, item.slug, item.metadataOnly)
             totalTransferredBytes += res.bytes
-            if (res.applied) pushedCount++
+            if (res.applied) {
+              pushedCount++
+              const row = ctx.storage.getSession(item.slug)
+              if (row && !movedStamp(row.moved_to)) sharedThreads.set(item.slug, row.session_id)
+            }
           } catch (error) {
             threadErrors++
             firstThreadError ??= `@${item.slug}: ${error instanceof Error ? error.message : String(error)}`
             log.warn("peer", `sync push @${item.slug} to ${record.name} failed: ${error instanceof Error ? error.message : String(error)}`)
           }
+        }
+
+        const peersChanged = syncStore.reconcileProjectPeerThreads(
+          ws.key,
+          record.id,
+          record.name,
+          [...sharedThreads.entries()].map(([slug, sessionId]) => ({ slug, sessionId })),
+        )
+        if (peersChanged) {
+          ctx.board.refresh()
         }
       }
 
@@ -2248,6 +2295,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
       if (code === SYNC_NOT_ENABLED_CODE) {
+        if (syncStore.clearPeerThreads(peerId) > 0) notifyPeersChanged()
         return setSyncStatus(peerId, {
           ...prev,
           enabled: true,
@@ -2413,7 +2461,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       partialActive: false,
       remoteActive: false,
     })
-    if (rec.remoteActive) ctx.board.refresh()
+    ctx.board.refresh()
 
     const note = rec.pathNotePending && fromName && fromHome && fromWorkDir
       ? movedNote(fromName, name, [
@@ -2433,7 +2481,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     const seenIds = new Set<string>()
     for (const raw of requested) {
       if (!raw || typeof raw !== "object") continue
-      const item = raw as { identities?: unknown; home?: unknown }
+      const item = raw as { identities?: unknown; home?: unknown; known?: unknown }
       const identities = Array.isArray(item.identities) ? item.identities.filter((id): id is string => typeof id === "string") : []
       const homeFlag = item.home === true
       const ws = matchSyncWorkspace(identities, homeFlag)
@@ -2442,21 +2490,35 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       const ctx = await deps.openProject(ws.id)
       if (!ctx) continue
       const projInfo = syncProjectInfoFor(ctx, ws)
-      projects.push(
-        buildProjectCatalog({
-          db: ctx.storage.db,
-          project: projInfo,
-          bucketOf: (sid) => transcriptBucket(ctx, sid),
-          home: deps.home,
-          selfId,
-          selfName: name,
-          syncStore,
-          isThreadActive: (row) => isThreadActive(ctx, row),
-          identities: ws.identities,
-          ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
-          ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
-        }),
-      )
+      const catalog = buildProjectCatalog({
+        db: ctx.storage.db,
+        project: projInfo,
+        bucketOf: (sid) => transcriptBucket(ctx, sid),
+        home: deps.home,
+        selfId,
+        selfName: name,
+        syncStore,
+        isThreadActive: (row) => isThreadActive(ctx, row),
+        identities: ws.identities,
+        ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
+        ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
+      })
+      projects.push(catalog)
+      if (Array.isArray(item.known)) {
+        const localBySlug = new Map(catalog.threads.filter((t) => !t.movedAway).map((t) => [t.slug, t.sessionId]))
+        const matched: { slug: string; sessionId: string }[] = []
+        for (const entry of item.known) {
+          if (!entry || typeof entry !== "object") continue
+          const slug = typeof (entry as { slug?: unknown }).slug === "string" ? (entry as { slug: string }).slug : ""
+          const sessionId = typeof (entry as { sessionId?: unknown }).sessionId === "string" ? (entry as { sessionId: string }).sessionId : ""
+          if (slug && sessionId && localBySlug.get(slug) === sessionId) {
+            matched.push({ slug, sessionId })
+          }
+        }
+        if (syncStore.reconcileProjectPeerThreads(ws.key, peer.id, peer.name, matched)) {
+          ctx.board.refresh()
+        }
+      }
     }
     return { projects }
   }
@@ -2500,6 +2562,16 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
       ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
     })
+    if (!movedStamp(row.moved_to)) {
+      const changed = syncStore.recordThreadSyncPeer({
+        projectKey: ws.key,
+        slug,
+        sessionId: row.session_id,
+        peerId: peer.id,
+        peerName: peer.name,
+      })
+      if (changed) ctx.board.refresh()
+    }
     return {
       result: {
         slug,
@@ -2594,6 +2666,14 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       pathNotePending: false,
       remoteActive: false,
     })
+    syncStore.recordThreadSyncPeer({
+      projectKey: ws.key,
+      slug,
+      sessionId: row.session_id,
+      peerId: peer.id,
+      peerName: peer.name,
+    })
+    ctx.board.refresh()
     return { ok: true, needsPull, ownerEpoch: nextOwnerEpoch }
   }
 
@@ -2673,6 +2753,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         pathNotePending: false,
         partialActive: false,
         lastSyncedAtMs: Date.now(),
+      })
+      syncStore.recordThreadSyncPeer({
+        projectKey: ws.key,
+        slug,
+        sessionId,
+        peerId: peer.id,
+        peerName: peer.name,
       })
       try {
         ctx.board.refresh()
@@ -2815,6 +2902,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           store.remove(peer.id)
           syncRuntime.delete(peer.id)
           syncStore.clearRemoteActiveForPeer(peer.id)
+          syncStore.clearPeerThreads(peer.id)
           ensureSyncLoop()
           notifyPeersChanged()
           audit("peerUnpair", "ok", { detail: { peer: peerRef(peer), by: "peer" } })
@@ -3018,6 +3106,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       store.remove(id)
       syncRuntime.delete(id)
       syncStore.clearRemoteActiveForPeer(id)
+      syncStore.clearPeerThreads(id)
       ensureSyncLoop()
       notifyPeersChanged()
       audit("peerUnpair", "ok", { detail: { peer: peerRef(record), by: "this machine" } })
@@ -3036,6 +3125,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         syncRuntime.delete(id)
         resyncWanted.delete(id)
         syncStore.clearRemoteActiveForPeer(id)
+        syncStore.clearPeerThreads(id)
       } else {
         syncRuntime.set(id, { enabled: true, state: record.url ? "syncing" : "error", ...(record.url ? {} : { lastError: `No address is saved for ${record.name}` }) })
       }
@@ -3052,6 +3142,36 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     },
     notifyChange,
     isRemoteThreadActive: (slug, sessionId) => syncStore.isRemoteActive(slug, sessionId),
+    syncedMachinesFor: (slug, sessionId, localActive = false) => {
+      const recorded = syncStore.listSyncedPeers(slug, sessionId)
+      if (recorded.length === 0) return undefined
+      const livePeers: { id: string; name: string }[] = []
+      const seen = new Set<string>([selfId])
+      for (const entry of recorded) {
+        if (seen.has(entry.peerId)) continue
+        const live = store.get(entry.peerId)
+        if (!live || !live.syncThreads) continue
+        seen.add(live.id)
+        livePeers.push({ id: live.id, name: live.name })
+      }
+      if (livePeers.length === 0) return undefined
+      const owner = syncStore.getThreadOwner(slug, sessionId)
+      const activeId = localActive
+        ? selfId
+        : owner && (owner.ownerPeerId === selfId || livePeers.some((p) => p.id === owner.ownerPeerId))
+          ? owner.ownerPeerId
+          : selfId
+      const machines: ThreadSyncMachine[] = [
+        { id: selfId, name, local: true, ...(activeId === selfId ? { active: true } : {}) },
+        ...livePeers.map((peer) => ({
+          id: peer.id,
+          name: peer.name,
+          ...(activeId === peer.id ? { active: true } : {}),
+        })),
+      ]
+      machines.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id))
+      return machines
+    },
     claimForRun,
     setListener: async (enabled, port) => {
       const config = { enabled, port: port ?? store.listener().port ?? DEFAULT_PEER_PORT }

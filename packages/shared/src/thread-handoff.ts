@@ -256,6 +256,17 @@ export const ThreadMoveStamp = z.object({
 })
 export type ThreadMoveStamp = z.infer<typeof ThreadMoveStamp>
 
+/** One computer holding a synced copy of a thread (peer-sync.ts). */
+export const ThreadSyncMachine = z.object({
+  id: PeerId,
+  name: z.string(),
+  /** True for the machine serving this view. */
+  local: z.boolean().optional(),
+  /** True for the machine that currently owns or is running this thread. */
+  active: z.boolean().optional(),
+})
+export type ThreadSyncMachine = z.infer<typeof ThreadSyncMachine>
+
 /**
  * ONE MOVE IN A THREAD'S HISTORY, kept on its session row (`move_log`, JSON) and carried along with it, so
  * every machine it has been on can draw where in the conversation it changed hands ("Moved to B").

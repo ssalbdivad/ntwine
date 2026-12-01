@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import * as RadixTabs from "@radix-ui/react-tabs"
 import type { BoardSnapshot, ThreadView } from "@ntwine/shared"
 import { ThreadHeader } from "./components/ChatView.tsx"
+import { SyncedMachinesBar } from "./components/ThreadMove.tsx"
 import { TooltipProvider } from "./components/Tooltip.tsx"
 import { store } from "./store.ts"
 import { FACT_CASES } from "./facts-fixture-cases.ts"
@@ -70,9 +71,11 @@ const factThreads = FACT_CASES.map((c) => ({ ...base, id: c.id, title: c.title, 
 store.board = { projectDir: "/fixture", homeDir: "/fixture", threads: FACTS ? factThreads : [claudeThread, codexThread] } as BoardSnapshot
 
 function HeaderFixture({ slug, body = true }: { slug: string; body?: boolean }) {
+  const thread = store.board?.threads.find((t) => t.id === slug)
   return (
     <RadixTabs.Root value="chat" className="flex min-h-0 flex-1 flex-col">
       <ThreadHeader slug={slug} onStatusApplied={() => {}} onClose={() => {}} />
+      <SyncedMachinesBar thread={thread} />
       {body && <div className="flex min-h-28 flex-1 items-center justify-center px-5 text-center text-[12px] text-muted">
         Drawer body — title controls remain in the header title line.
       </div>}

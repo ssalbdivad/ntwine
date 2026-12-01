@@ -1524,4 +1524,81 @@ describe("opt-in full peer thread sync", () => {
       "Desktop's healthy conversation DB must survive when Mac's copy is corrupt",
     )
   })
+
+  it("tracks synced machines on both peers, flips active owner on claim, and clears when sync is disabled", async () => {
+    const slug = "synced-machines-header-test"
+    const sid = "d8d8d8d8-d8d8-4d8d-8d8d-d8d8d8d8d8d8"
+    const deskName = desktop.service.state().self.name
+    const macName = mac.service.state().self.name
+
+    desktop.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-12-01T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 1,
+      archived: 0,
+      rested_at: "2026-12-01T10:01:00.000Z",
+      title_auto: 0,
+      title: "Synced machines header",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: sid,
+    })
+    desktop.repoCtx.storage.setBackend(slug, "claude")
+    desktop.repoCtx.storage.setClaudeRuntime(slug, "broker")
+    const deskClaudeDir = join(desktop.home, ".claude", "projects", cwdSlug(desktop.repoDir))
+    mkdirSync(deskClaudeDir, { recursive: true })
+    writeFileSync(
+      join(deskClaudeDir, `${sid}.jsonl`),
+      [
+        JSON.stringify({ type: "user", message: { content: "hi" } }),
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "hello" }] } }),
+      ].join("\n") + "\n",
+    )
+
+    // Before sync: not synced anywhere.
+    assert.equal(desktop.service.syncedMachinesFor(slug, sid), undefined)
+
+    // Sync from Desktop -> Mac: both sides list both machines, with Desktop active.
+    const syncRes = await desktop.service.syncNow(macId)
+    assert.equal(syncRes.state, "synced")
+    assert.equal(syncRes.lastError, undefined, `sync error: ${syncRes.lastError}`)
+    assert.ok(mac.repoCtx.storage.getSession(slug), "Mac should have received the synced session")
+    const onDesk = desktop.service.syncedMachinesFor(slug, sid)
+    const onMac = mac.service.syncedMachinesFor(slug, sid)
+    assert.ok(onDesk && onDesk.length === 2, "Desktop lists both machines")
+    assert.ok(onMac && onMac.length === 2, "Mac lists both machines")
+    assert.deepEqual(
+      onDesk.map((m) => ({ name: m.name, local: Boolean(m.local), active: Boolean(m.active) })),
+      [
+        { name: deskName, local: true, active: true },
+        { name: macName, local: false, active: false },
+      ].sort((a, b) => a.name.localeCompare(b.name)),
+    )
+    assert.deepEqual(
+      onMac.map((m) => ({ name: m.name, local: Boolean(m.local), active: Boolean(m.active) })),
+      [
+        { name: deskName, local: false, active: true },
+        { name: macName, local: true, active: false },
+      ].sort((a, b) => a.name.localeCompare(b.name)),
+    )
+
+    // Mac claims ownership for a follow-up: active flips to Mac on BOTH machines immediately.
+    const macRow = mac.repoCtx.storage.getSession(slug)!
+    await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.equal(mac.service.syncedMachinesFor(slug, sid)?.find((m) => m.active)?.name, macName)
+    assert.equal(desktop.service.syncedMachinesFor(slug, sid)?.find((m) => m.active)?.name, macName)
+
+    // Local active runtime overrides owner while a turn is running locally.
+    assert.equal(desktop.service.syncedMachinesFor(slug, sid, true)?.find((m) => m.active)?.name, deskName)
+
+    // Disabling sync on Desktop clears syncedMachines immediately.
+    desktop.service.setSync(macId, false)
+    assert.equal(desktop.service.syncedMachinesFor(slug, sid), undefined)
+    desktop.service.setSync(macId, true)
+  })
 })
