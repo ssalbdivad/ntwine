@@ -833,6 +833,11 @@ export class AcpBridge {
     return liveAcpDaemonRecordListed(this.options.stateDir, sessionId) !== null
   }
 
+  /** True while `openOnce` is in flight (spawning/loading the ACP session before `runTurn` claims `live.turn`). */
+  isOpening(sessionId: string): boolean {
+    return this.opening.has(sessionId)
+  }
+
   turnLiveness(threadSlug: string, sessionId: string): AcpTurnLiveness | undefined {
     const live = this.sessions.get(sessionId)
     if (!live || live.slug !== threadSlug) return undefined

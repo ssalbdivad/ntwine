@@ -591,4 +591,146 @@ describe("opt-in full peer thread sync", () => {
       services.set(mac.url, mac.service)
     }
   })
+
+  it("never rolls back or deletes an Antigravity conversation DB after an active mid-turn sync", async () => {
+    const sid = "66666666-6666-4666-8666-666666666666"
+    const agyId = "77777777-7777-4777-8777-777777777777"
+    const slug = "agy-active-midturn"
+
+    mac.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: null,
+      title_auto: 0,
+      title: "Active agy mid-turn sync",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend(slug, "acp")
+    mac.repoCtx.storage.setAcpAgent(slug, "antigravity")
+    mac.repoCtx.storage.setAgentSession(slug, agyId)
+
+    const macAcpPath = join(mac.repoStateDir, "acp", `${sid}.jsonl`)
+    mkdirSync(join(macAcpPath, ".."), { recursive: true })
+    writeFileSync(
+      macAcpPath,
+      `${JSON.stringify({ kind: "acp-session", at: "2026-11-30T10:00:00.000Z", acpSessionId: agyId, cwd: mac.repoDir })}\n` +
+        `${JSON.stringify({ kind: "turn-start", at: "2026-11-30T10:00:01.000Z" })}\n`,
+    )
+    const macAgyDb = join(mac.agyHome, "conversations", `${agyId}.db`)
+    makeFakeAgyDb(macAgyDb, `file://${mac.repoDir}`)
+
+    // 1. Thread is active on Mac: sync pushes a partialActive snapshot (omitting the live .db) to Desktop.
+    mac.activeSlugs.add(slug)
+    const midTurn = await mac.service.syncNow(desktopId)
+    assert.equal(midTurn.state, "synced")
+    const deskAgyDb = join(desktop.agyHome, "conversations", `${agyId}.db`)
+    assert.ok(!existsSync(deskAgyDb), "active mid-turn sync must omit the live conversation DB")
+
+    // 2. Turn finishes on Mac (append assistant response to transcript and set rested_at).
+    mac.activeSlugs.delete(slug)
+    writeFileSync(
+      macAcpPath,
+      readFileSync(macAcpPath, "utf8") +
+        `${JSON.stringify({ kind: "assistant-text", at: "2026-11-30T10:00:05.000Z", text: "Completed answer", final: true })}\n`,
+    )
+    mac.repoCtx.storage.setRestedAt(slug, "2026-11-30T10:00:05.000Z")
+
+    // 3. Even if Desktop's replica files had a newer mtime than Mac's, Mac owns the thread and must
+    //    push its complete copy (including conversations/<id>.db) rather than pulling Desktop's partial copy.
+    const retiredBefore = mac.retiredDaemons.length
+    const afterRest = await mac.service.syncNow(desktopId)
+    assert.equal(afterRest.state, "synced")
+    assert.ok(existsSync(macAgyDb), "owner conversation DB must never be deleted by sync")
+    assert.ok(existsSync(deskAgyDb), "replica must receive the full conversation DB once owner rests")
+    assert.equal(readFakeAgyWorkspaceUri(deskAgyDb), `file://${desktop.repoDir}`)
+    assert.ok(readFileSync(macAcpPath, "utf8").includes("Completed answer"), "owner transcript must not be rolled back")
+    assert.equal(mac.retiredDaemons.length, retiredBefore, "owner daemon must not be retired by a sync rollback")
+
+    // 4. Desktop initiating sync immediately afterward must also converge with 0 bytes transferred.
+    const fromDesk = await desktop.service.syncNow(macId)
+    assert.equal(fromDesk.state, "synced")
+    assert.equal(fromDesk.transferredBytes, 0)
+    assert.ok(existsSync(macAgyDb), "owner conversation DB must stay intact when replica initiates sync")
+  })
+
+  it("converges monotonic read state and cross-OS brain attachment citations without looping", async () => {
+    const sid = "88888888-8888-4888-8888-888888888888"
+    const agyId = "99999999-9999-4999-8999-999999999999"
+    const slug = "agy-attach-read-converge"
+    const attachName = "1795892323834-0d87aee3-image.png"
+
+    mac.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: "2026-11-30T10:02:00.000Z",
+      unread: 0,
+      exited: 1,
+      archived: 0,
+      rested_at: "2026-11-30T10:01:00.000Z",
+      title_auto: 0,
+      title: "Attachment and read convergence",
+      state: "open",
+      meta: null,
+      seen_at: "2026-11-30T10:02:00.000Z",
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend(slug, "acp")
+    mac.repoCtx.storage.setAcpAgent(slug, "antigravity")
+    mac.repoCtx.storage.setAgentSession(slug, agyId)
+
+    const macAcpPath = join(mac.repoStateDir, "acp", `${sid}.jsonl`)
+    mkdirSync(join(macAcpPath, ".."), { recursive: true })
+    writeFileSync(
+      macAcpPath,
+      `${JSON.stringify({ kind: "acp-session", at: "2026-11-30T10:00:00.000Z", acpSessionId: agyId, cwd: mac.repoDir })}\n`,
+    )
+    const macAgyDb = join(mac.agyHome, "conversations", `${agyId}.db`)
+    makeFakeAgyDb(macAgyDb, `file://${mac.repoDir}`)
+    const macBrainLog = join(mac.agyHome, "brain", agyId, ".system_generated", "logs", "transcript.jsonl")
+    mkdirSync(join(macBrainLog, ".."), { recursive: true })
+    writeFileSync(
+      macBrainLog,
+      `${JSON.stringify({ content: `See ${join(mac.repoStateDir, "attachments", attachName)}` })}\n`,
+    )
+    const macAttach = join(mac.repoStateDir, "attachments", attachName)
+    mkdirSync(join(macAttach, ".."), { recursive: true })
+    writeFileSync(macAttach, Buffer.from("fake-png-bytes"))
+
+    const first = await mac.service.syncNow(desktopId)
+    assert.equal(first.state, "synced")
+    assert.ok(existsSync(join(desktop.repoStateDir, "attachments", attachName)))
+
+    // Simulate divergent read progress (Desktop has seen_at null and unread 1 while interacted_at is newer
+    // so both tie on metaUpdatedMs): one sync must propagate the merged read state so the next transfers 0 bytes.
+    desktop.repoCtx.storage.db
+      .prepare("UPDATE session SET seen_at = NULL, last_read_at = NULL, unread = 1, interacted_at = ? WHERE project_id = ? AND slug = ?")
+      .run("2026-11-30T10:05:00.000Z", desktop.repoId, slug)
+    mac.repoCtx.storage.db
+      .prepare("UPDATE session SET interacted_at = ? WHERE project_id = ? AND slug = ?")
+      .run("2026-11-30T10:05:00.000Z", mac.repoId, slug)
+
+    const reconcile = await mac.service.syncNow(desktopId)
+    assert.equal(reconcile.state, "synced")
+    const deskAfter = desktop.repoCtx.storage.getSession(slug)!
+    assert.equal(deskAfter.seen_at, "2026-11-30T10:02:00.000Z")
+    assert.equal(deskAfter.unread, 0)
+
+    const steadyMac = await mac.service.syncNow(desktopId)
+    assert.equal(steadyMac.state, "synced")
+    assert.equal(steadyMac.transferredBytes, 0, "second sync after convergence must transfer 0 bytes")
+    const steadyDesk = await desktop.service.syncNow(macId)
+    assert.equal(steadyDesk.state, "synced")
+    assert.equal(steadyDesk.transferredBytes, 0, "peer-initiated sync after convergence must transfer 0 bytes")
+  })
 })
