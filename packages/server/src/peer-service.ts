@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { hostname, networkInterfaces, tmpdir } from "node:os"
@@ -72,6 +72,7 @@ import {
   packThreadSync,
   parseSyncManifest,
   planSyncDiff,
+  type ApplyThreadSyncSkipCode,
   type SyncCatalogTombstone,
   type SyncHaveFile,
   type SyncProjectCatalog,
@@ -83,8 +84,11 @@ import { restingBlock, type RestingBlock } from "./thread-hibernation.ts"
 import { leadingCd, newestTranscriptCwd, resolveThreadWorkingDir } from "./thread-cwd.ts"
 import { BundleError, unpackBundle } from "./thread-bundle.ts"
 import {
+  acceptSyncedHandover,
+  armedAutomationsOf,
   exportThread,
   importThread,
+  isValidMoveGit,
   manifestMovableBackend,
   markMovedAway,
   markMoveNoteTold,
@@ -93,6 +97,7 @@ import {
   untoldMoveNote,
   movableBackendOf,
   setMovedTo,
+  settleOriginForSyncedHandover,
   movedAwayBlock,
   movedStamp,
   MoveRefusal,
@@ -592,8 +597,14 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
 
   // ---- the origin side ----
 
+  type LocalRefusalOptions = {
+    ownMove?: boolean
+    allowHome?: boolean
+  }
+
   /** `ownMove`: asked from inside the move that holds this thread's in-flight slot, which must not refuse itself. */
-  function localRefusal(ctx: AppContext, row: SessionRow | undefined, ownMove = false): string | undefined {
+  function localRefusal(ctx: AppContext, row: SessionRow | undefined, opts: LocalRefusalOptions = {}): string | undefined {
+    const { ownMove = false, allowHome = false } = opts
     if (!row) return "No such thread in this project"
     const away = ownMove ? movedAwayBlock(row.moved_to) : blocked(ctx.project.id, row)
     if (away) return away
@@ -602,7 +613,9 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     if (!movable) return UNSUPPORTED_MOVE_BACKEND_REFUSAL
     if (movable === "antigravity" && !row.agent_session_id) return "This thread has no Antigravity conversation to move yet"
     if (movable === "codex" && !row.agent_session_id) return "This thread has no Codex rollout to move yet"
-    if (workDirOf(ctx.project) !== ctx.project.dir) return "A thread in Home cannot move: Home is not a repository both machines share"
+    if (workDirOf(ctx.project) !== ctx.project.dir && !(allowHome && isHomeWorkspace(ctx.project.id))) {
+      return "A thread in Home cannot move: Home is not a repository both machines share"
+    }
     // The resting gate, backend-neutral: nothing running, nothing owed to the worker.
     let pendingInteractions = 1
     try {
@@ -690,11 +703,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     if (!record) throw new Error("That machine is not paired with this one")
     const out: ThreadMovePreview = { peer: { id: record.id, name: record.name }, wipPaths: [], leftBehind: [] }
     const row = ctx.storage.getSession(slug)
-    const refusal = localRefusal(ctx, row) ?? (record.url ? undefined : `No address is saved for ${record.name}. Add one in Settings → Other machines`)
+    const isHome = isHomeWorkspace(ctx.project.id)
+    const allowHome = isHome && record.syncThreads === true
+    const refusal = localRefusal(ctx, row, { allowHome }) ?? (record.url ? undefined : `No address is saved for ${record.name}. Add one in Settings → Other machines`)
     if (refusal) return { ...out, refusal }
-    const identities = remoteIdentities(workDirOf(ctx.project))
-    if (!identities.length) return { ...out, refusal: "This project has no git remote, so the other machine cannot find its copy of it" }
-    const git = planGit(ctx, row!, transcriptBucket(ctx, row!.session_id), record.name)
+    const identities = isHome ? ["home"] : remoteIdentities(workDirOf(ctx.project))
+    if (!isHome && !identities.length) return { ...out, refusal: "This project has no git remote, so the other machine cannot find its copy of it" }
+    const git = isHome ? undefined : planGit(ctx, row!, transcriptBucket(ctx, row!.session_id), record.name)
     if (git && "refused" in git) return { ...out, refusal: git.refused }
     if (git) {
       if (carriesCheckout(git)) out.checkout = { rel: git.location.rel, branch: git.snapshot.branch }
@@ -702,8 +717,15 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       out.leftBehind = [...git.snapshot.leftBehind, ...git.elsewhere]
     }
     try {
-      const prepared = await call(record, "prepare", { identities, slug, sessionId: row!.session_id }) as { project: string; dir: string }
+      const prepared = await call(record, "prepare", {
+        identities,
+        slug,
+        sessionId: row!.session_id,
+        ...(isHome ? { home: true } : {}),
+        ...(record.syncThreads ? { sync: true } : {}),
+      }) as { project: string; dir: string; synced?: boolean }
       out.destination = { project: prepared.project, dir: prepared.dir }
+      if (prepared.synced) out.synced = true
     } catch (error) {
       if (error instanceof PeerUnreachable) out.unreachable = error.message
       else out.refusal = error instanceof Error ? error.message : String(error)
@@ -717,13 +739,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
 
   interface Packed { git: GitPlan | undefined; exported: ReturnType<typeof exportThread> }
 
-  /**
-   * Stop the resting worker and pack the thread for `record`: its rows, its files and, when it goes with
-   * it, its checkout. Both ways a thread leaves pack this way: a move sends the pack, a recall answers with it.
-   */
-  async function pack(ctx: AppContext, row: SessionRow, record: PeerRecord, moveId: string, workRoot: string): Promise<Packed> {
-    // Stop the resting worker so nothing writes to its transcript or database while it is copied.
-    // Its next input would cold-resume it from disk anyway; here there will be no next input.
+  /** Stop the resting worker so nothing writes to its transcript or SQLite DB while it is copied or synced. */
+  async function retireOriginDaemonForMove(ctx: AppContext, row: SessionRow): Promise<void> {
     if (row.backend === "acp") {
       if (ctx.acpBridge?.isAgentAlive(row.slug, row.session_id)) {
         ctx.acpBridge.releaseSession(row.slug, row.session_id, "session-deleted")
@@ -732,8 +749,20 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         }
       }
     } else if (ctx.claudeBroker?.retireDaemon({ threadSlug: row.slug, sessionId: row.session_id })) {
-      for (let waited = 0; waited < 5_000 && ctx.claudeBroker.isDaemonAlive(row.session_id); waited += 100) await new Promise((done) => setTimeout(done, 100))
+      for (let waited = 0; waited < 5_000 && ctx.claudeBroker.isDaemonAlive(row.session_id); waited += 100) {
+        await new Promise((done) => setTimeout(done, 100))
+      }
     }
+  }
+
+  /**
+   * Stop the resting worker and pack the thread for `record`: its rows, its files and, when it goes with
+   * it, its checkout. Both ways a thread leaves pack this way: a move sends the pack, a recall answers with it.
+   */
+  async function pack(ctx: AppContext, row: SessionRow, record: PeerRecord, moveId: string, workRoot: string): Promise<Packed> {
+    // Stop the resting worker so nothing writes to its transcript or database while it is copied.
+    // Its next input would cold-resume it from disk anyway; here there will be no next input.
+    await retireOriginDaemonForMove(ctx, row)
     const bucket = transcriptBucket(ctx, row.session_id)
     const git = planGit(ctx, row, bucket, record.name)
     if (git && "refused" in git) throw new MoveRefusal(git.refused)
@@ -757,13 +786,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     return { git, exported }
   }
 
-  /**
-   * The other machine has the thread: this copy becomes a read-only stub naming where it went, and the
-   * uncommitted files that went with it are put back as the checkout had them. Returns notes for the human.
-   */
-  function departed(ctx: AppContext, slug: string, record: PeerRecord, moveId: string, packed: { git: GitPlan | undefined; createdAt: string }): string[] {
-    markMovedAway(ctx.storage.scope, slug, stampFor(record, moveId), { from: name, at: packed.createdAt })
-    const { git } = packed
+  function revertOriginMovedPaths(git: GitPlan | undefined): string[] {
     const notes: string[] = []
     if (git && git.snapshot.paths.length) {
       try {
@@ -775,6 +798,16 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     }
     if (git?.snapshot.leftBehind.length) notes.push(`${git.snapshot.leftBehind.length} uncommitted file(s) in ${name}'s main checkout were not this thread's edits and stayed there`)
     if (git?.elsewhere.length) notes.push(`Its uncommitted edits outside ${git.location.rel === "." ? "the main checkout" : git.location.rel} stayed on ${name}: ${git.elsewhere.join(", ")}`)
+    return notes
+  }
+
+  /**
+   * The other machine has the thread: this copy becomes a read-only stub naming where it went, and the
+   * uncommitted files that went with it are put back as the checkout had them. Returns notes for the human.
+   */
+  function departed(ctx: AppContext, slug: string, record: PeerRecord, moveId: string, packed: { git: GitPlan | undefined; createdAt: string }): string[] {
+    markMovedAway(ctx.storage.scope, slug, stampFor(record, moveId), { from: name, at: packed.createdAt })
+    const notes = revertOriginMovedPaths(packed.git)
     void ctx.board.rebuild().catch(() => {})
     return notes
   }
@@ -794,13 +827,102 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     const workRoot = mkdtempSync(join(tmpdir(), "ntwine-move-"))
     try {
       const row = ctx.storage.getSession(slug)
+      const isHome = isHomeWorkspace(ctx.project.id)
+      const allowHome = isHome && record.syncThreads === true
       // A retry reads the thread as it was before its unfinished move stamped it.
-      const refusal = localRefusal(ctx, row && resumeId ? { ...row, moved_to: null } : row, true)
+      const refusal = localRefusal(ctx, row && resumeId ? { ...row, moved_to: null } : row, { ownMove: true, allowHome })
       if (refusal) throw new MoveRefusal(refusal)
       if (!row) throw new MoveRefusal("No such thread in this project")
-      const identities = remoteIdentities(workDirOf(ctx.project))
-      if (!identities.length) throw new MoveRefusal("This project has no git remote, so the other machine cannot find its copy of it")
-      await call(record, "prepare", { identities, slug, sessionId: row.session_id, ...(resumeId ? { moveId: resumeId } : {}) })
+      const identities = isHome ? ["home"] : remoteIdentities(workDirOf(ctx.project))
+      if (!isHome && !identities.length) throw new MoveRefusal("This project has no git remote, so the other machine cannot find its copy of it")
+      const prepared = await call(record, "prepare", {
+        identities,
+        slug,
+        sessionId: row.session_id,
+        ...(isHome ? { home: true } : {}),
+        ...(record.syncThreads ? { sync: true } : {}),
+        ...(resumeId ? { moveId: resumeId } : {}),
+      }) as { project: string; dir: string; synced?: boolean }
+
+      // Mutual thread sync is active: sync the thread incrementally up to date on the peer, transfer any
+      // uncommitted git work, and hand control to the peer while keeping both machines synced (no stub).
+      if (prepared.synced && !resumeId) {
+        const ws = syncWorkspaceForCtx(ctx)
+        if (!ws) throw new MoveRefusal("This project cannot be synced with the other machine")
+        await retireOriginDaemonForMove(ctx, row)
+        const bucket = transcriptBucket(ctx, row.session_id)
+        const git = isHome ? undefined : planGit(ctx, row, bucket, record.name)
+        if (git && "refused" in git) throw new MoveRefusal(git.refused)
+        let gitMeta: MoveGit | null = null
+        let gitBundle: Buffer | undefined
+        if (git && carriesCheckout(git)) {
+          const file = join(workRoot, "wip.bundle")
+          writeWipBundle({ root: git.location.root, wip: git.snapshot.wip, file })
+          gitMeta = { rel: git.location.rel, branch: git.snapshot.branch, head: git.snapshot.head, wip: git.snapshot.wip, paths: git.snapshot.paths }
+          gitBundle = readFileSync(file)
+        }
+        const notRearmed = armedAutomationsOf(ctx.storage.db, ctx.project.id, slug)
+        const pushed = await pushSingleThread(record, ctx, ws, slug, false, true, { forceResting: true, forHandover: true })
+        if (pushed.skipped && pushed.skipCode !== "peer-ahead") {
+          throw new MoveRefusal(pushed.skipReason ?? `Could not sync @${slug} to ${record.name}`)
+        }
+        const moveId = randomUUID()
+        const createdAt = new Date().toISOString()
+        const localRec = syncStore.getThreadSync(ws.key, slug)
+        const localOwnerEpoch = localRec?.sessionId === row.session_id ? localRec.ownerEpoch : 1
+        const handed = await call(
+          record,
+          "sync-handover",
+          {
+            identities: ws.identities,
+            home: ws.home,
+            slug,
+            sessionId: row.session_id,
+            moveId,
+            createdAt,
+            fromHome: deps.home,
+            fromWorkDir: workDirOf(ctx.project),
+            ownerEpoch: localOwnerEpoch,
+            notRearmed,
+            git: gitMeta,
+          },
+          { ...(gitBundle ? { blob: gitBundle } : {}), timeoutMs: 5 * 60_000, acts: true },
+        ) as { slug: string; ownerEpoch: number; notes: string[] }
+        syncStore.upsertThreadSync({
+          projectKey: ws.key,
+          slug,
+          sessionId: row.session_id,
+          ownerPeerId: record.id,
+          ownerPeerName: record.name,
+          ownerEpoch: handed.ownerEpoch,
+          syncedFromPeerId: localRec?.syncedFromPeerId,
+          syncedFromPeerName: localRec?.syncedFromPeerName,
+          syncedFromHome: localRec?.syncedFromHome,
+          syncedFromWorkDir: localRec?.syncedFromWorkDir,
+          pathNotePending: false,
+          partialActive: false,
+          lastSyncedAtMs: Date.now(),
+        })
+        settleOriginForSyncedHandover(ctx.storage.scope, slug, { from: name, to: record.name, at: createdAt, moveId })
+        const notes = [...(Array.isArray(handed.notes) ? handed.notes : []), ...revertOriginMovedPaths(git)]
+        ctx.board.refresh()
+        void ctx.board.rebuild().catch(() => {})
+        ctx.transcriptChange.emit([slug])
+        audit("threadMoveOut", "ok", {
+          project: auditProject,
+          thread: slug,
+          detail: {
+            peer: peerRef(record),
+            moveId,
+            synced: true,
+            pushedBytes: pushed.bytes,
+            wipPaths: git?.snapshot.paths.length ?? 0,
+            checkout: git?.location.rel ?? null,
+          },
+        })
+        return { peer: { id: record.id, name: record.name }, slug: handed.slug, notes }
+      }
+
       const moveId = resumeId ?? randomUUID()
       const { git, exported } = await pack(ctx, row, record, moveId, workRoot)
 
@@ -1108,15 +1230,49 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
 
   // ---- the destination side ----
 
-  async function onPrepare(peer: PeerRecord, args: { identities?: unknown; slug?: unknown; sessionId?: unknown; moveId?: unknown }): Promise<unknown> {
+  type PrepareArgs = {
+    identities?: unknown
+    slug?: unknown
+    sessionId?: unknown
+    moveId?: unknown
+    home?: unknown
+    sync?: unknown
+  }
+
+  async function onPrepare(peer: PeerRecord, args: PrepareArgs): Promise<unknown> {
     const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
-    const project = projectFor(identities)
-    if (!project) throw new Error(`${name} has no copy of this project. Clone it there and add it to ntwine first`)
+    const homeFlag = args.home === true
+    const mutualSync = args.sync === true && store.get(peer.id)?.syncThreads === true
+    if (homeFlag && !mutualSync) {
+      throw new Error(`A thread in Home cannot move unless Sync threads is turned on for both machines`)
+    }
+    const project = homeFlag ? matchSyncWorkspace(identities, true) : projectFor(identities)
+    if (!project) {
+      throw new Error(homeFlag ? `${name} has no Home workspace open in ntwine` : `${name} has no copy of this project. Clone it there and add it to ntwine first`)
+    }
     const ctx = await deps.openProject(project.id)
     if (!ctx) throw new Error(`${name} could not open its copy of this project`)
     if (typeof args.slug !== "string" || typeof args.sessionId !== "string") throw new Error("malformed request")
+    if (mutualSync) {
+      const existing = ctx.storage.getSession(args.slug)
+      if (existing) {
+        if (existing.session_id !== args.sessionId) {
+          throw new Error(`${name} already has a different thread named @${args.slug} in ${project.name}`)
+        }
+        if (threadRuntimeActivity(ctx, existing).activelyRunning) {
+          throw new Error(`${name} is already running @${args.slug}`)
+        }
+      }
+      return { project: project.name, dir: workDirOf(ctx.project), peer: peer.name, synced: true }
+    }
     const standing = slugStanding(ctx.storage.db, ctx.project.id, args.slug, args.sessionId, typeof args.moveId === "string" ? args.moveId : undefined)
-    if (standing === "taken") throw new Error(`${name} already has a different thread named @${args.slug} in ${project.name}`)
+    if (standing === "taken") {
+      const existing = ctx.storage.getSession(args.slug)
+      if (existing && existing.session_id === args.sessionId) {
+        throw new Error(`${name} already has a live copy of @${args.slug} in ${project.name}. Turn on Sync threads on both machines to hand it over`)
+      }
+      throw new Error(`${name} already has a different thread named @${args.slug} in ${project.name}`)
+    }
     return { project: project.name, dir: workDirOf(ctx.project), peer: peer.name }
   }
 
@@ -1257,7 +1413,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     moving.set(moveKey, `This thread is moving to ${peer.name}`)
     const workRoot = mkdtempSync(join(tmpdir(), "ntwine-move-"))
     try {
-      const refusal = localRefusal(ctx, resumeId ? { ...row, moved_to: null } : row, true)
+      const refusal = localRefusal(ctx, resumeId ? { ...row, moved_to: null } : row, { ownMove: true })
       if (refusal) throw new Error(`${name} cannot hand it back yet: ${refusal.charAt(0).toLowerCase()}${refusal.slice(1)}`)
       const moveId = resumeId ?? randomUUID()
       const { git, exported } = await pack(ctx, row, peer, moveId, workRoot)
@@ -1716,12 +1872,30 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     }
   }
 
+  type ApplyIncomingSyncOptions = {
+    forHandover?: boolean
+  }
+
+  type PushSingleThreadOptions = {
+    forceResting?: boolean
+    forHandover?: boolean
+  }
+
+  type PushSingleThreadResult = {
+    bytes: number
+    applied: boolean
+    skipped?: boolean
+    skipReason?: string
+    skipCode?: ApplyThreadSyncSkipCode
+  }
+
   async function applyIncomingSyncBlob(
     ctx: AppContext,
     ws: LocalSyncWorkspace,
     peer: PeerRecord,
     blob: Buffer,
-  ): Promise<{ ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean; mergedAhead?: boolean } | { needFullFiles: true; reason: string } | { skipped: true; reason: string }> {
+    opts: ApplyIncomingSyncOptions = {},
+  ): Promise<{ ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean; mergedAhead?: boolean } | { needFullFiles: true; reason: string } | { skipped: true; reason: string; skipCode?: ApplyThreadSyncSkipCode }> {
     let unpacked
     try {
       unpacked = await unpackBundle(blob)
@@ -1740,8 +1914,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       selfName: name,
       peer: { id: peer.id, name: peer.name },
       syncStore,
-      isLocalActive: (row) => isThreadActive(ctx, row),
-      beforeReplaceFiles: (row) => retireIdleDaemon(ctx, row),
+      isLocalActive: (row) => (opts.forHandover ? threadRuntimeActivity(ctx, row).activelyRunning : isThreadActive(ctx, row)),
+      beforeReplaceFiles: (row) => (opts.forHandover ? stopAndRetireForTakeover(ctx, row).then(() => {}) : retireIdleDaemon(ctx, row)),
       manifest,
       files: unpacked.files,
       ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
@@ -1804,7 +1978,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     slug: string,
     metadataOnly: boolean,
     allowEcho = true,
-  ): Promise<{ bytes: number; applied: boolean }> {
+    opts: PushSingleThreadOptions = {},
+  ): Promise<PushSingleThreadResult> {
     const projInfo = syncProjectInfoFor(ctx, ws)
     const row = ctx.storage.getSession(slug)
     if (!row) return { bytes: 0, applied: false }
@@ -1820,7 +1995,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         selfId,
         selfName: name,
         syncStore,
-        isThreadActive: (r) => isThreadActive(ctx, r),
+        isThreadActive: (r) => (opts.forceResting ? false : isThreadActive(ctx, r)),
         haveFiles,
         metadataOnly: metaOnly,
         ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
@@ -1829,9 +2004,9 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       const resp = await call(
         record,
         "sync-push",
-        { identities: ws.identities, home: ws.home, slug },
+        { identities: ws.identities, home: ws.home, slug, ...(opts.forHandover ? { forHandover: true } : {}) },
         { blob: packed.blob, timeoutMs: 5 * 60_000, acts: true },
-      ) as { ok?: boolean; needFullFiles?: boolean; skipped?: boolean; mergedAhead?: boolean } | null
+      ) as { ok?: boolean; needFullFiles?: boolean; skipped?: boolean; reason?: string; skipCode?: ApplyThreadSyncSkipCode; mergedAhead?: boolean } | null
       return { bytes: packed.blob.length, resp }
     }
 
@@ -1862,7 +2037,17 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       const pulled = await pullSingleThread(record, ctx, ws, slug, true, false).catch(() => ({ bytes: 0, applied: false }))
       bytes += pulled.bytes
     }
-    return { bytes, applied: finalResp?.ok === true }
+    return {
+      bytes,
+      applied: finalResp?.ok === true,
+      ...(finalResp?.skipped === true
+        ? {
+            skipped: true,
+            ...(typeof finalResp.reason === "string" ? { skipReason: finalResp.reason } : {}),
+            ...(finalResp.skipCode ? { skipCode: finalResp.skipCode } : {}),
+          }
+        : {}),
+    }
   }
 
   async function runSyncCycle(peerId: string): Promise<PeerSyncStatus> {
@@ -2275,7 +2460,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     const token = `sync:${randomUUID()}`
     arriving = token
     try {
-      const result = await applyIncomingSyncBlob(ctx, ws, peer, blob)
+      const result = await applyIncomingSyncBlob(ctx, ws, peer, blob, { forHandover: args.forHandover === true })
       return result
     } finally {
       if (arriving === token) arriving = undefined
@@ -2350,6 +2535,119 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       pathNotePending: false,
     })
     return { ok: true, needsPull }
+  }
+
+  /**
+   * Take control of a thread that is already synced on this machine (following a `sync-push` that
+   * ensured files and rows are up to date): restores any carried git WIP first, retires any warm
+   * daemon, claims ownership in `peer-sync.db`, records the move divider and arrival note, and
+   * queues the arrival turn so the worker picks up where it left off while both machines stay synced.
+   */
+  async function onSyncHandover(peer: PeerRecord, args: Record<string, unknown>, blob: Buffer): Promise<unknown> {
+    const { ctx, ws, slug } = await resolveSyncTarget(peer, args)
+    const sessionId = typeof args.sessionId === "string" ? args.sessionId : ""
+    const moveId = typeof args.moveId === "string" ? args.moveId : ""
+    const createdAt = typeof args.createdAt === "string" ? args.createdAt : new Date().toISOString()
+    const fromHome = typeof args.fromHome === "string" ? args.fromHome : ""
+    const fromWorkDir = typeof args.fromWorkDir === "string" ? args.fromWorkDir : ""
+    const incomingEpoch = typeof args.ownerEpoch === "number" && Number.isFinite(args.ownerEpoch) ? args.ownerEpoch : 1
+    const notRearmed = Array.isArray(args.notRearmed) ? args.notRearmed.filter((item): item is string => typeof item === "string") : []
+    const rawGit = args.git ?? null
+    if (!sessionId || !moveId || !fromHome || !fromWorkDir) throw new Error("malformed sync-handover request")
+    if (rawGit !== null && (!isValidMoveGit(rawGit) || blob.length === 0)) {
+      throw new Error("the thread's handover git payload is malformed")
+    }
+    if (arriving === moveId) throw notYet("This thread is already arriving")
+    if (arriving) throw new Error(`${name} is taking in another thread; try again in a moment`)
+    arriving = moveId
+    const auditProject = { id: ctx.project.id, dir: workDirOf(ctx.project) }
+    try {
+      const row = ctx.storage.getSession(slug)
+      if (!row || row.session_id !== sessionId) {
+        throw new Error(`${name} does not have synced thread @${slug}`)
+      }
+      const prev = syncStore.getThreadSync(ws.key, slug)
+      const matchedPrev = prev && prev.sessionId === sessionId ? prev : undefined
+      if (movedStamp(row.moved_from)?.moveId === moveId) {
+        return { slug, duplicate: true, ownerEpoch: matchedPrev?.ownerEpoch ?? incomingEpoch + 1, notes: [] }
+      }
+      if (threadRuntimeActivity(ctx, row).activelyRunning) {
+        throw new PeerRefusal(`${name} is already running @${slug}`, THREAD_RUNNING_ON_PEER_CODE)
+      }
+      // GIT FIRST: restore uncommitted work before changing ownership or queueing any turn.
+      if (rawGit !== null) {
+        const scratch = join(tmpdir(), `ntwine-move-${randomUUID()}.bundle`)
+        try {
+          writeFileSync(scratch, blob, { mode: 0o600 })
+          const restored = restoreWip({ mainCheckout: workDirOf(ctx.project), ...rawGit, bundleFile: scratch, slug })
+          if ("refused" in restored) throw new Error(restored.refused)
+        } finally {
+          rmSync(scratch, { force: true })
+        }
+      }
+      await stopAndRetireForTakeover(ctx, row)
+      const cwdMaps = [
+        { from: fromWorkDir, to: workDirOf(ctx.project) },
+        { from: fromHome, to: deps.home },
+      ]
+      acceptSyncedHandover(ctx.storage.scope, slug, {
+        peer: { id: peer.id, name: peer.name },
+        selfName: name,
+        moveId,
+        createdAt,
+        cwdMaps,
+        notRearmed,
+      })
+      const nextEpoch = Math.max(matchedPrev?.ownerEpoch ?? 1, incomingEpoch) + 1
+      syncStore.upsertThreadSync({
+        projectKey: ws.key,
+        slug,
+        sessionId,
+        ownerPeerId: selfId,
+        ownerPeerName: name,
+        ownerEpoch: nextEpoch,
+        syncedFromPeerId: peer.id,
+        syncedFromPeerName: peer.name,
+        syncedFromHome: fromHome,
+        syncedFromWorkDir: fromWorkDir,
+        pathNotePending: false,
+        partialActive: false,
+        lastSyncedAtMs: Date.now(),
+      })
+      try {
+        ctx.board.refresh()
+        void ctx.board.rebuild().catch(() => {})
+        ctx.tailer.nudge?.()
+        ctx.transcriptChange.emit([slug])
+      } catch (error) {
+        log.warn("peer", `the board did not refresh after @${slug} handover: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      queueArrivalTurn(ctx, slug, moveId, peer)
+      const notes = notRearmed.length ? [`Not re-armed on ${name}: ${notRearmed.join(", ")}`] : []
+      audit("threadMoveIn", "ok", {
+        project: auditProject,
+        thread: slug,
+        detail: {
+          peer: peerRef(peer),
+          moveId,
+          synced: true,
+          ownerEpoch: nextEpoch,
+          wipPaths: rawGit?.paths.length ?? 0,
+          checkout: rawGit?.rel ?? null,
+        },
+      })
+      return { slug, duplicate: false, ownerEpoch: nextEpoch, notes }
+    } catch (error) {
+      audit("threadMoveIn", "refused", {
+        project: auditProject,
+        thread: slug,
+        error: error instanceof Error ? error.message : String(error),
+        detail: { peer: peerRef(peer), synced: true },
+      })
+      throw error
+    } finally {
+      if (arriving === moveId) arriving = undefined
+    }
   }
 
   // ---- inbound ----
@@ -2451,6 +2749,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           return reply({ ok: true, result: await onSyncTombstones(peer, args) })
         case "sync-claim":
           return reply({ ok: true, result: await onSyncClaim(peer, args) })
+        case "sync-handover":
+          return reply({ ok: true, result: await onSyncHandover(peer, args, blob) })
         case "unpair":
           store.remove(peer.id)
           syncRuntime.delete(peer.id)

@@ -306,10 +306,12 @@ export type ApplyThreadSyncInput = {
   codexHome?: string
 }
 
+export type ApplyThreadSyncSkipCode = "different-session" | "local-active" | "peer-ahead"
+
 export type ApplyThreadSyncResult =
   | { ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean; mergedAhead?: boolean }
   | { needFullFiles: true; reason: string }
-  | { skipped: true; reason: string }
+  | { skipped: true; reason: string; skipCode?: ApplyThreadSyncSkipCode }
   | { refused: string }
 
 export type ApplyTombstonesInput = {
@@ -1212,21 +1214,21 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
 
   // Collision check: never overwrite a different conversation sharing the same slug.
   if (existing && existing.session_id !== sessionId) {
-    return { skipped: true, reason: `Slug @${slug} belongs to a different local session` }
+    return { skipped: true, reason: `Slug @${slug} belongs to a different local session`, skipCode: "different-session" }
   }
   if (existing && isLocalActive(existing)) {
-    return { skipped: true, reason: `Thread @${slug} is currently active on this machine` }
+    return { skipped: true, reason: `Thread @${slug} is currently active on this machine`, skipCode: "local-active" }
   }
   const prevSync = syncStore.getThreadSync(project.key, slug)
   const matchedPrevSync = prevSync && prevSync.sessionId === sessionId ? prevSync : undefined
-  if (!manifest.metadataOnly && existing) {
+  if (!manifest.metadataOnly && existing && !movedStamp(existing.moved_to)) {
     if (matchedPrevSync && manifest.thread.ownerEpoch < matchedPrevSync.ownerEpoch) {
-      return { skipped: true, reason: `Incoming thread @${slug} has stale ownerEpoch` }
+      return { skipped: true, reason: `Incoming thread @${slug} has stale ownerEpoch`, skipCode: "peer-ahead" }
     }
     const locallyOwned = matchedPrevSync ? matchedPrevSync.ownerPeerId === selfId : manifest.thread.ownerId === selfId
     const sameEpoch = !matchedPrevSync || manifest.thread.ownerEpoch === matchedPrevSync.ownerEpoch
     if (sameEpoch && locallyOwned && manifest.thread.ownerId === selfId && manifest.from.peerId !== selfId) {
-      return { skipped: true, reason: `Refusing replica file overwrite for locally owned thread @${slug}` }
+      return { skipped: true, reason: `Refusing replica file overwrite for locally owned thread @${slug}`, skipCode: "peer-ahead" }
     }
   }
   // Never overwrite an unrelated thread that already owns one of these session ids.

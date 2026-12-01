@@ -369,6 +369,18 @@ export type ImportResult =
   | { ok: true; slug: string; duplicate: boolean; notes: string[] }
   | { refused: string }
 
+/** Shape-check a `MoveGit` payload carried by a move manifest or a synced handover. */
+export function isValidMoveGit(value: unknown): value is MoveGit {
+  if (!value || typeof value !== "object") return false
+  const g = value as Partial<MoveGit>
+  const str = (v: unknown): v is string => typeof v === "string"
+  if (!str(g.rel) || !(g.rel === "." || /^\.ntwine\/worktrees\/[^/]+$/.test(g.rel))) return false
+  if (!(g.branch === null || str(g.branch))) return false
+  if (!str(g.head) || !/^[0-9a-f]{40,64}$/.test(g.head) || !str(g.wip) || !/^[0-9a-f]{40,64}$/.test(g.wip)) return false
+  if (!Array.isArray(g.paths) || !g.paths.every((path) => str(path) && safeRelativePath(path))) return false
+  return true
+}
+
 /** Shape-check a manifest that arrived from another machine. Undefined means it is unusable. */
 export function parseManifest(value: Record<string, unknown>): MoveManifest | undefined {
   const m = value as Partial<MoveManifest>
@@ -387,12 +399,7 @@ export function parseManifest(value: Record<string, unknown>): MoveManifest | un
   if (session.slug !== m.thread.slug || session.session_id !== m.thread.sessionId) return undefined
   if (m.thread.backend === "acp" && (!m.thread.acpAgent || !m.thread.agentSessionId || session.acp_agent !== m.thread.acpAgent || session.agent_session_id !== m.thread.agentSessionId)) return undefined
   if (m.thread.backend === "codex" && (!m.thread.agentSessionId || session.agent_session_id !== m.thread.agentSessionId)) return undefined
-  if (m.git !== null) {
-    const g = m.git
-    if (!g || !str(g.rel) || !(g.rel === "." || /^\.ntwine\/worktrees\/[^/]+$/.test(g.rel)) || !(g.branch === null || str(g.branch))) return undefined
-    if (!str(g.head) || !/^[0-9a-f]{40,64}$/.test(g.head) || !str(g.wip) || !/^[0-9a-f]{40,64}$/.test(g.wip)) return undefined
-    if (!Array.isArray(g.paths) || !g.paths.every((path) => str(path) && safeRelativePath(path))) return undefined
-  }
+  if (m.git !== null && !isValidMoveGit(m.git)) return undefined
   return m as MoveManifest
 }
 
@@ -906,6 +913,92 @@ export function markMovedAway(scope: ProjectScope, slug: string, stamp: ThreadMo
     scope.prepare("UPDATE wake_delivery SET state = 'superseded', lease_owner = NULL, lease_until = NULL WHERE project_id = @project_id AND thread_slug = ? AND state IN ('pending', 'leased')").run(slug)
     if (hasCodexBindingTable) {
       scope.prepare("DELETE FROM codex_app_server_session WHERE project_id = @project_id AND thread_slug = ?").run(slug)
+    }
+  }).immediate()
+}
+
+export type SyncedHandoverOriginInput = {
+  from: string
+  to: string
+  at: string
+  moveId: string
+}
+
+export type SyncedHandoverAcceptInput = {
+  peer: ImportPeer
+  selfName: string
+  moveId: string
+  createdAt: string
+  cwdMaps: readonly PrefixMap[]
+  notRearmed: readonly string[]
+}
+
+/** Local automations currently armed on a thread that do not re-arm on the receiving machine. */
+export function armedAutomationsOf(db: Database, projectId: string, slug: string): string[] {
+  const armed = (table: string) =>
+    tableExists(db, table)
+      ? (db.prepare<[string, string], { n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE project_id = ? AND thread_slug = ? AND state = 'armed'`).get(projectId, slug)?.n ?? 0)
+      : 0
+  const session = db
+    .prepare<[string, string], Pick<SessionRow, "recurring_on_rest" | "recurring_on_schedule" | "recurring_on_compact" | "deadline_at">>(
+      "SELECT recurring_on_rest, recurring_on_schedule, recurring_on_compact, deadline_at FROM session WHERE project_id = ? AND slug = ?",
+    )
+    .get(projectId, slug)
+  const out: string[] = []
+  const count = (n: number, one: string, many: string) => (n ? out.push(`${n} ${n === 1 ? one : many}`) : 0)
+  count(armed("thread_timer"), "timer", "timers")
+  count(armed("command_watch"), "command watch", "command watches")
+  if (session && (session.recurring_on_rest || session.recurring_on_schedule || session.recurring_on_compact)) out.push("its recurring prompt")
+  if (session?.deadline_at) out.push("its time limit")
+  return out
+}
+
+/**
+ * Hand control of a synced thread to the peer without turning this copy into a read-only stub:
+ * records the move divider and settles local automations so nothing double-fires here, while
+ * leaving `moved_to` clear and the thread live so bidirectional sync keeps flowing.
+ */
+export function settleOriginForSyncedHandover(scope: ProjectScope, slug: string, departure: SyncedHandoverOriginInput): void {
+  const now = Date.now()
+  scope.db.transaction(() => {
+    const current = scope.prepare<[string], { move_log: string | null }>("SELECT move_log FROM session WHERE project_id = @project_id AND slug = ?").get(slug)
+    const moveLog = appendMoveLog(current?.move_log, { from: departure.from, to: departure.to, at: departure.at, moveId: departure.moveId })
+    scope.prepare(`UPDATE session SET move_log = @moveLog, snoozed_until = NULL, snooze_prompt = NULL,
+      recurring_on_rest = 0, recurring_on_schedule = 0, recurring_on_compact = 0,
+      deadline_at = NULL, deadline_set_at = NULL, deadline_set_by = NULL, deadline_stage = NULL
+      WHERE project_id = @project_id AND slug = @slug`).run({ moveLog, slug })
+    for (const [table, settled] of [["thread_timer", "cancelled"], ["pr_watch", "dropped"], ["command_watch", "cancelled"], ["thread_watch", "dropped"]] as const) {
+      if (tableExists(scope.db, table)) {
+        scope.prepare(`UPDATE ${table} SET state = '${settled}', settled_at = @now WHERE project_id = @project_id AND thread_slug = @slug AND state = 'armed'`).run({ now, slug })
+      }
+    }
+    if (tableExists(scope.db, "wake_delivery")) {
+      scope.prepare("UPDATE wake_delivery SET state = 'superseded', lease_owner = NULL, lease_until = NULL WHERE project_id = @project_id AND thread_slug = ? AND state IN ('pending', 'leased')").run(slug)
+    }
+  }).immediate()
+}
+
+/**
+ * Take control of a synced thread on the destination machine: clears any pre-sync `moved_to` stub,
+ * records the move divider and one-time arrival note (`moved_from`), and clears stale wakes so the
+ * arrival turn can run cleanly.
+ */
+export function acceptSyncedHandover(scope: ProjectScope, slug: string, input: SyncedHandoverAcceptInput): void {
+  const stamp: ThreadMoveStamp & { note: string } = {
+    peerId: input.peer.id,
+    peerName: input.peer.name,
+    at: new Date().toISOString(),
+    moveId: input.moveId,
+    note: movedNote(input.peer.name, input.selfName, input.cwdMaps, input.notRearmed),
+  }
+  scope.db.transaction(() => {
+    const current = scope.prepare<[string], { move_log: string | null }>("SELECT move_log FROM session WHERE project_id = @project_id AND slug = ?").get(slug)
+    const moveLog = appendMoveLog(current?.move_log, { from: input.peer.name, to: input.selfName, at: input.createdAt, moveId: input.moveId })
+    scope.prepare(`UPDATE session SET moved_to = NULL, moved_from = @movedFrom, move_log = @moveLog,
+      snoozed_until = NULL, snooze_prompt = NULL
+      WHERE project_id = @project_id AND slug = @slug`).run({ movedFrom: JSON.stringify(stamp), moveLog, slug })
+    if (tableExists(scope.db, "wake_delivery")) {
+      scope.prepare("UPDATE wake_delivery SET state = 'superseded', lease_owner = NULL, lease_until = NULL WHERE project_id = @project_id AND thread_slug = ? AND state IN ('pending', 'leased')").run(slug)
     }
   }).immediate()
 }

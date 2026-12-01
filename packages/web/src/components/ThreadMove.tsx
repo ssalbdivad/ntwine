@@ -389,7 +389,11 @@ function MovePlan({ plan }: { plan: ThreadMovePreview }) {
           </>
         ) : null}
       </dl>
-      <p className="m-0 text-[11.5px] text-muted-70">The thread stays readable here, and continues on the other machine.</p>
+      <p className="m-0 text-[11.5px] text-muted-70">
+        {plan.synced
+          ? `Control moves to ${plan.peer.name} and both machines stay in sync.`
+          : "The thread stays readable here, and continues on the other machine."}
+      </p>
     </>
   )
 }

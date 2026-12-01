@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
-import { threadIdentityName } from "@ntwine/shared"
+import { moveLogOf, threadIdentityName } from "@ntwine/shared"
 import type { RequestOrigin } from "./audit.ts"
 import type { AppContext } from "./context.ts"
 import { HOME_WORKSPACE_ID } from "./home-workspace.ts"
@@ -14,7 +14,7 @@ import { cwdSlug } from "./project.ts"
 import Database from "./sqlite.ts"
 import { createStorage } from "./storage.ts"
 import { createTailStateCache, encodeTailState, fenceMatches, measureFence, type TailStateCache } from "./tail-cache.ts"
-import { stripMovedNote } from "./thread-move.ts"
+import { movedStamp, stripMovedNote, untoldMoveNote } from "./thread-move.ts"
 
 // END-TO-END PEER THREAD SYNC TESTS:
 // Two isolated machines (`mac` and `desktop`), each with its own HOME, its own clone of one shared git
@@ -138,6 +138,10 @@ function makeStubContext(input: StubContextInput): AppContext {
     transcriptChange: {
       emit: () => {},
     },
+    backendFor: (kind?: string) =>
+      kind === "acp"
+        ? { transcriptPath: (sessionId: string) => join(input.stateDir, "acp", `${sessionId}.jsonl`) }
+        : undefined,
     claudeBroker: {
       retireDaemon: ({ threadSlug, sessionId }: { threadSlug: string; sessionId: string }) => {
         input.activeSlugs.delete(threadSlug)
@@ -1094,5 +1098,254 @@ describe("opt-in full peer thread sync", () => {
     await mac.service.claimForRun(mac.repoCtx, macClaudeRow, { forceTakeover: true })
     assert.equal(desktop.warmDaemons.has(claudeSlug), false, "forceTakeover must release live Claude broker daemon")
     desktop.telemetryOverrides.delete(claudeSlug)
+  })
+
+  it("hands control of an already-synced thread via Move, syncs latest delta & WIP, queues arrival turn, and stays synced", async () => {
+    // Seed a shared base commit on both clones so real git WIP snapshotting & restoration run end to end.
+    const gitExec = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@test", ...args], { cwd, stdio: "ignore" })
+    gitExec(desktop.repoDir, "checkout", "-B", "main")
+    writeFileSync(join(desktop.repoDir, "app.ts"), "export const v = 1\n")
+    gitExec(desktop.repoDir, "add", "app.ts")
+    gitExec(desktop.repoDir, "commit", "-m", "base")
+    gitExec(desktop.repoDir, "push", "-u", "origin", "main")
+    gitExec(mac.repoDir, "fetch", "origin", "main")
+    gitExec(mac.repoDir, "checkout", "-B", "main", "origin/main")
+
+    // 1. Seed an Antigravity thread on Desktop and sync it to Mac (so Mac has a live synced copy with moved_to = null).
+    const slug = "again-just-switched-over-to-mac"
+    const sid = "34343434-3434-4343-8343-343434343434"
+    const agyId = "45454545-4545-4454-8454-454545454545"
+    desktop.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-12-01T09:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-12-01T09:05:00.000Z",
+      title_auto: 0,
+      title: "lg-blank",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.repoCtx.storage.setBackend(slug, "acp")
+    desktop.repoCtx.storage.setAcpAgent(slug, "antigravity")
+    desktop.repoCtx.storage.setAgentSession(slug, agyId)
+    const deskAcpPath = join(desktop.repoStateDir, "acp", `${sid}.jsonl`)
+    mkdirSync(join(deskAcpPath, ".."), { recursive: true })
+    writeFileSync(
+      deskAcpPath,
+      `${JSON.stringify({ kind: "acp-session", at: "2026-12-01T09:00:00.000Z", acpSessionId: agyId, cwd: desktop.repoDir })}\n`,
+    )
+    const deskAgyDb = join(desktop.agyHome, "conversations", `${agyId}.db`)
+    makeFakeAgyDb(deskAgyDb, `file://${desktop.repoDir}`)
+
+    assert.equal((await desktop.service.syncNow(macId)).state, "synced")
+    assert.ok(mac.repoCtx.storage.getSession(slug), "Mac should already hold the synced copy")
+    assert.equal(mac.repoCtx.storage.getSession(slug)?.moved_to ?? null, null)
+
+    // 2. Append an unsynced turn on Desktop, record a local edit to app.ts, arm a local timer, and hold a warm daemon.
+    const appPath = join(desktop.repoDir, "app.ts")
+    const editEvents = [
+      { kind: "turn-start", at: "2026-12-01T09:05:59.000Z" },
+      {
+        kind: "tool-call",
+        at: "2026-12-01T09:06:00.000Z",
+        callId: "c1",
+        name: "edit_file",
+        input: { Path: appPath, Target: "export const v = 1", Replacement: "export const v = 2" },
+        acp: { kind: "edit", locations: [{ path: appPath }] },
+      },
+      { kind: "tool-result", at: "2026-12-01T09:06:01.000Z", callId: "c1", output: "ok" },
+      {
+        kind: "assistant-text",
+        at: "2026-12-01T09:07:00.000Z",
+        text: "latest-unsynced-turn-before-move",
+        final: true,
+      },
+      { kind: "turn-end", at: "2026-12-01T09:07:01.000Z" },
+    ]
+    writeFileSync(deskAcpPath, `${readFileSync(deskAcpPath, "utf8")}${editEvents.map((e) => JSON.stringify(e)).join("\n")}\n`)
+    writeFileSync(join(desktop.repoDir, "app.ts"), "export const v = 2\n")
+    desktop.repoCtx.storage.scope
+      .prepare(
+        "INSERT INTO thread_timer (project_id, id, thread_slug, prompt, fire_at, state, created_at) VALUES (@project_id, ?, ?, ?, ?, 'armed', ?)",
+      )
+      .run("tmr_sync_handover", slug, "check later", Date.now() + 60_000, Date.now())
+    desktop.warmDaemons.add(slug)
+
+    // 3. Preview must succeed with synced: true (never "already has a different thread") and list the uncommitted edit.
+    const prev = await desktop.service.preview(desktop.repoCtx, slug, macId)
+    assert.equal(prev.refusal, undefined, `unexpected preview refusal: ${prev.refusal}`)
+    assert.equal(prev.unreachable, undefined)
+    assert.equal(prev.synced, true)
+    assert.equal(prev.destination?.dir, mac.repoDir)
+    assert.deepEqual(prev.wipPaths, ["app.ts"])
+
+    // 4. Move hands control to Mac: retires Desktop's warm daemon, syncs the latest turn + full agy DB,
+    //    transfers app.ts WIP, disarms Desktop's timer without stubbing Desktop, and queues Mac's arrival turn.
+    const retiredBefore = desktop.retiredDaemons.length
+    const moved = await desktop.service.move(desktop.repoCtx, slug, macId)
+    assert.equal(moved.slug, slug)
+    assert.equal(moved.peer.name, "mac")
+    assert.ok(desktop.retiredDaemons.length > retiredBefore, "origin warm daemon should be retired before syncing")
+    assert.ok(moved.notes.some((n) => n.includes("Not re-armed on mac: 1 timer")))
+
+    // Desktop stays live & synced (NOT a moved_to stub, NOT archived), with local timer settled.
+    const deskAfter = desktop.repoCtx.storage.getSession(slug)!
+    assert.equal(deskAfter.moved_to ?? null, null)
+    assert.equal(deskAfter.state, "open")
+    const deskTimerState = desktop.repoCtx.storage.db
+      .prepare<[string, string], { state: string }>("SELECT state FROM thread_timer WHERE project_id = ? AND id = ?")
+      .get(desktop.repoId, "tmr_sync_handover")?.state
+    assert.equal(deskTimerState, "cancelled")
+
+    // Mac has the unsynced turn, full relocated agy DB, restored WIP, arrival wake, and matching move_log.
+    const macAcpPath = join(mac.repoStateDir, "acp", `${sid}.jsonl`)
+    assert.ok(readFileSync(macAcpPath, "utf8").includes("latest-unsynced-turn-before-move"))
+    const macAgyDb = join(mac.agyHome, "conversations", `${agyId}.db`)
+    assert.ok(existsSync(macAgyDb), "handover must sync the full Antigravity DB, never partialActive")
+    assert.equal(readFakeAgyWorkspaceUri(macAgyDb), `file://${mac.repoDir}`)
+    assert.equal(readFileSync(join(mac.repoDir, "app.ts"), "utf8"), "export const v = 2\n")
+    assert.equal(readFileSync(join(desktop.repoDir, "app.ts"), "utf8"), "export const v = 1\n")
+
+    const macAfter = mac.repoCtx.storage.getSession(slug)!
+    assert.equal(macAfter.moved_to ?? null, null)
+    assert.equal(untoldMoveNote(macAfter.moved_from), undefined, "arrival wake took the one-time note")
+    const macArrivals = mac.repoCtx.storage.scope
+      .prepare<[string], { state: string; message: string }>(
+        "SELECT state, message FROM wake_delivery WHERE project_id = @project_id AND thread_slug = ? AND fence_id LIKE 'move-arrival:%'",
+      )
+      .all(slug)
+    assert.equal(macArrivals.length, 1)
+    assert.equal(macArrivals[0]!.state, "pending")
+    assert.match(macArrivals[0]!.message, /^⟦ntwine⟧ This thread moved from desktop to mac\./)
+    assert.deepEqual(
+      moveLogOf(deskAfter.move_log).map((e) => `${e.from} > ${e.to}`),
+      ["desktop > mac"],
+    )
+    assert.deepEqual(moveLogOf(macAfter.move_log), moveLogOf(deskAfter.move_log))
+
+    // Mac owns the thread locally now (claimForRun is a zero-note no-op) and immediate sync transfers 0 bytes.
+    assert.deepEqual(await mac.service.claimForRun(mac.repoCtx, macAfter), {})
+    const quiet = await desktop.service.syncNow(macId)
+    assert.equal(quiet.state, "synced")
+    assert.equal(quiet.transferredBytes, 0, "post-handover sync must converge with 0 bytes")
+
+    // New turns written on Mac keep syncing back to Desktop cleanly!
+    writeFileSync(
+      macAcpPath,
+      `${readFileSync(macAcpPath, "utf8")}${JSON.stringify({ kind: "assistant-text", at: "2026-12-01T09:10:00.000Z", text: "continued-on-mac", final: true })}\n`,
+    )
+    const syncedBack = await desktop.service.syncNow(macId)
+    assert.equal(syncedBack.state, "synced")
+    assert.ok(readFileSync(deskAcpPath, "utf8").includes("continued-on-mac"), "turns after synced move must sync back to origin")
+
+    // 5. Refusals still hold: actively running on Mac is refused, and a genuinely different session sharing a slug is refused.
+    mac.activeSlugs.add(slug)
+    const busyPrev = await desktop.service.preview(desktop.repoCtx, slug, macId)
+    assert.equal(busyPrev.refusal, `mac is already running @${slug}`)
+    mac.activeSlugs.delete(slug)
+
+    const clashSlug = "different-session-clash"
+    desktop.repoCtx.storage.upsertSession({
+      slug: clashSlug,
+      session_id: "56565656-5656-4565-8565-565656565656",
+      thread_name: threadIdentityName(clashSlug),
+      spawned_at: "2026-12-01T09:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-12-01T09:05:00.000Z",
+      title_auto: 0,
+      title: "Desk clash",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.repoCtx.storage.setBackend(clashSlug, "claude")
+    desktop.repoCtx.storage.setClaudeRuntime(clashSlug, "broker")
+    mac.repoCtx.storage.upsertSession({
+      slug: clashSlug,
+      session_id: "67676767-6767-4676-8676-676767676767",
+      thread_name: threadIdentityName(clashSlug),
+      spawned_at: "2026-12-01T09:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-12-01T09:05:00.000Z",
+      title_auto: 0,
+      title: "Mac clash",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    const clashPrev = await desktop.service.preview(desktop.repoCtx, clashSlug, macId)
+    assert.equal(clashPrev.refusal, `mac already has a different thread named @${clashSlug} in ntwine-proj`)
+
+    // 6. Home workspace threads also hand over cleanly when mutual sync is enabled.
+    const homeSlug = "home-synced-handover"
+    const homeSid = "78787878-7878-4787-8787-787878787878"
+    desktop.homeCtx.storage.upsertSession({
+      slug: homeSlug,
+      session_id: homeSid,
+      thread_name: threadIdentityName(homeSlug),
+      spawned_at: "2026-12-01T09:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-12-01T09:05:00.000Z",
+      title_auto: 0,
+      title: "Home synced thread",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.homeCtx.storage.setBackend(homeSlug, "claude")
+    desktop.homeCtx.storage.setClaudeRuntime(homeSlug, "broker")
+    const deskHomeBucket = join(desktop.home, ".claude", "projects", cwdSlug(desktop.home))
+    mkdirSync(deskHomeBucket, { recursive: true })
+    writeFileSync(
+      join(deskHomeBucket, `${homeSid}.jsonl`),
+      `${JSON.stringify({ type: "user", cwd: desktop.home, message: { content: "run mac command" } })}\n`,
+    )
+    const homePrev = await desktop.service.preview(desktop.homeCtx, homeSlug, macId)
+    assert.equal(homePrev.refusal, undefined, `unexpected home preview refusal: ${homePrev.refusal}`)
+    assert.equal(homePrev.synced, true)
+    const homeMoved = await desktop.service.move(desktop.homeCtx, homeSlug, macId)
+    assert.equal(homeMoved.slug, homeSlug)
+    assert.ok(mac.homeCtx.storage.getSession(homeSlug), "Home thread should arrive on Mac")
+    assert.equal(desktop.homeCtx.storage.getSession(homeSlug)?.moved_to ?? null, null)
+
+    // 7. A pre-sync moved_to stub on Mac is healed when Desktop hands the synced thread back to Mac.
+    const preStub = JSON.stringify({ peerId: desktopId, peerName: "desktop", at: "2026-11-29T00:00:00.000Z", moveId: "old-pre-sync-move" })
+    mac.repoCtx.storage.scope.prepare("UPDATE session SET moved_to = ?, state = 'archived' WHERE project_id = @project_id AND slug = ?").run(preStub, slug)
+    const healedMove = await desktop.service.move(desktop.repoCtx, slug, macId)
+    assert.equal(healedMove.slug, slug)
+    assert.equal(movedStamp(mac.repoCtx.storage.getSession(slug)?.moved_to), undefined, "pre-sync moved_to stub should be cleared on handover")
+    assert.equal(mac.repoCtx.storage.getSession(slug)?.state, "open")
+
+    // 8. When sync is turned off on one side while both hold the same session_id, preview gives an accurate message.
+    mac.service.setSync(desktopId, false)
+    try {
+      const offPrev = await desktop.service.preview(desktop.repoCtx, slug, macId)
+      assert.equal(
+        offPrev.refusal,
+        `mac already has a live copy of @${slug} in ntwine-proj. Turn on Sync threads on both machines to hand it over`,
+      )
+    } finally {
+      mac.service.setSync(desktopId, true)
+    }
   })
 })

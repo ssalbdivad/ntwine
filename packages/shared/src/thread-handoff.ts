@@ -228,6 +228,8 @@ export const ThreadMovePreview = z.object({
   leftBehind: z.array(z.string()).default([]),
   /** Commits the destination does not have yet, by count (from the bundle). */
   bytes: z.number().int().optional(),
+  /** True when both machines have thread sync enabled: hands control over while keeping both synced. */
+  synced: z.boolean().optional(),
 })
 export type ThreadMovePreview = z.infer<typeof ThreadMovePreview>
 
