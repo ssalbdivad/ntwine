@@ -57,7 +57,11 @@ test("notifications and the file opener are the MACHINE's, shared by every proje
     const seen = getSettings(beta, box.home)
     assert.equal(seen.notifications, false)
     assert.equal(seen.localFileOpener, "cursor")
+    assert.equal(seen.verbosity, "minimal")
     assert.ok(existsSync(machineConfigPath(box.home)))
+
+    setSettings(beta, { ...seen, verbosity: "terse" }, box.home)
+    assert.equal(getSettings(alpha, box.home).verbosity, "terse", "verbosity is machine-wide across projects")
   } finally {
     box.done()
   }
@@ -161,7 +165,7 @@ test("a pre-store settings.json is read until the next save promotes it into the
     assert.equal(getSettings(alpha, box.home).localFileOpener, "cursor")
 
     setSettings(alpha, { ...getSettings(alpha, box.home), notifications: false }, box.home)
-    assert.deepEqual(readMachineConfig(box.home, "settings", Settings.partial()), { notifications: false, localFileOpener: "cursor", removeIdleWorktreesDays: 7, deleteDoneThreadsUntouchedDays: 0, hiddenQuotaChips: [] })
+    assert.deepEqual(readMachineConfig(box.home, "settings", Settings.partial()), { notifications: false, localFileOpener: "cursor", removeIdleWorktreesDays: 7, deleteDoneThreadsUntouchedDays: 0, hiddenQuotaChips: [], verbosity: "minimal" })
     assert.equal(JSON.parse(readFileSync(legacyMachineSettingsPath(box.home), "utf8")).notifications, undefined, "the legacy file is never written again")
     // The store now wins outright, even where the legacy file disagrees.
     writeLegacySettings(box.home, { localFileOpener: "vscode" })

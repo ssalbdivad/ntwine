@@ -131,6 +131,7 @@ export async function noticeClaudeShellStopped(deps: ShellStopDeps, slug: string
       appendSystemPrompt: claudeWorkerSystemPrompt(row.session_id, deps.project, {
         capabilities: workerCapabilities(deps.editors, workDirOf(deps.project)),
         deadline: deadlineSection(row),
+        verbosity: deps.getSettings().verbosity,
       }),
       model: row.model ?? undefined,
       effort: row.effort ?? undefined,

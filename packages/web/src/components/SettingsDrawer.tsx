@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useSnapshot } from "valtio"
 import { ArrowLeft, Check, ChevronRight, Copy } from "lucide-react"
-import type { Settings } from "@ntwine/shared"
+import type { AgentVerbosity, Settings } from "@ntwine/shared"
 import { store, type ConnectionState } from "../store.ts"
 import { copyTextToClipboard } from "../lib/clipboard.ts"
 import { prefs } from "../lib/prefs.ts"
@@ -33,6 +33,12 @@ import { SlashCommandsField } from "./SlashCommandsField.tsx"
 const RETENTION_DAYS = [1, 7, 30, 90] as const
 // The idle periods "Remove idle worktrees after" offers, in days.
 const IDLE_WORKTREE_DAYS = [1, 3, 7, 14, 30] as const
+const VERBOSITY_OPTIONS: readonly { value: AgentVerbosity; label: string }[] = [
+  { value: "minimal", label: "Minimal" },
+  { value: "terse", label: "Terse" },
+  { value: "concise", label: "Concise" },
+  { value: "detailed", label: "Detailed" },
+]
 
 type NotifPerm = "default" | "granted" | "denied" | "unsupported"
 function currentPerm(): NotifPerm {
@@ -117,6 +123,8 @@ export function SettingsDrawer({ offerUpdate = false }: {
         saveState={saveState}
         notifications={draft ? draft.notifications : null}
         onNotifications={toggleNotifications}
+        verbosity={draft ? (draft.verbosity ?? "minimal") : null}
+        onVerbosity={(v) => draft && update({ ...draft, verbosity: v })}
         perm={perm}
         offerUpdate={offerUpdate}
       />
@@ -193,6 +201,18 @@ export function SettingsDrawer({ offerUpdate = false }: {
             <SettingsField label="Show recent threads" help={SETTINGS_HELP.showRecentThreads}>
               <ShowRecentThreadsToggle />
               {inEditor ? <EditorHint>Your browser keeps its own.</EditorHint> : null}
+            </SettingsField>
+
+            {/* Machine-wide, defaults to "minimal" (shared Settings `verbosity`, server workerPrompt.ts). */}
+            <SettingsField label="Agent verbosity" help={SETTINGS_HELP.verbosity}>
+              <Select
+                variant="bordered"
+                value={draft.verbosity ?? "minimal"}
+                onValueChange={(v) => update({ ...draft, verbosity: v as AgentVerbosity })}
+                options={[...VERBOSITY_OPTIONS]}
+                indicatorPosition="right"
+                ariaLabel="Agent verbosity"
+              />
             </SettingsField>
 
             {/* Its own files, not a Settings value: saved by its own button (SlashCommandsField.tsx). */}
@@ -391,24 +411,30 @@ function MobileSwitch({ checked, disabled, label, onChange }: { checked: boolean
   )
 }
 
-function MobileSettingsPage({
-  shown,
-  onClose,
-  saveState,
-  notifications,
-  onNotifications,
-  perm,
-  offerUpdate,
-}: {
+type MobileSettingsPageProps = {
   shown: boolean
   onClose: () => void
   saveState: SaveState
   /** Null while the server settings are still loading — the switch waits rather than guessing. */
   notifications: boolean | null
   onNotifications: (on: boolean) => void
+  verbosity: AgentVerbosity | null
+  onVerbosity: (verbosity: AgentVerbosity) => void
   perm: NotifPerm
   offerUpdate: boolean
-}) {
+}
+
+function MobileSettingsPage({
+  shown,
+  onClose,
+  saveState,
+  notifications,
+  onNotifications,
+  verbosity,
+  onVerbosity,
+  perm,
+  offerUpdate,
+}: MobileSettingsPageProps) {
   const { connection } = useSnapshot(store)
   const { snoozePreset } = useSnapshot(prefs)
   const conn = CONNECTION_WORD[connection]
@@ -466,6 +492,15 @@ function MobileSettingsPage({
               if (isSnoozePreset(v)) prefs.snoozePreset = v
             }}
           />
+          {verbosity ? (
+            <MobilePickerRow
+              data="agent-verbosity"
+              label="Agent verbosity"
+              value={verbosity}
+              options={VERBOSITY_OPTIONS}
+              onChange={onVerbosity}
+            />
+          ) : null}
           <div className={MOBILE_ROW}>
             <span className="min-w-0 flex-1 truncate">Notifications</span>
             <MobileSwitch

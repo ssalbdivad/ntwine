@@ -6215,6 +6215,9 @@ export type PermissionMode = z.infer<typeof PermissionMode>
 export const LocalFileOpener = z.enum(["system", "cursor", "vscode", "editor", "finder", "copy"])
 export type LocalFileOpener = z.infer<typeof LocalFileOpener>
 
+export const AgentVerbosity = z.enum(["minimal", "terse", "concise", "detailed"])
+export type AgentVerbosity = z.infer<typeof AgentVerbosity>
+
 export const Settings = z.object({
   // The mode NEW Claude workers launch in. Settings surfaces exactly two of them — `bypassPermissions`
   // (--dangerously-skip-permissions, the shipped default since 0.7.2) and `auto` — because those are the only two
@@ -6285,6 +6288,12 @@ export const Settings = z.object({
   // Default action for a vetted non-image local path in agent markdown. Image clicks always use the
   // OS default viewer so screenshots retain their expected behavior.
   localFileOpener: LocalFileOpener.optional(),
+  /**
+   * How brief workers keep their summaries, questions, and replies across every backend and project.
+   * Machine-level: this is the operator's reading preference, not a property of a repository. Optional
+   * so stored blobs predating the setting parse cleanly; defaultSettings pins "minimal".
+   */
+  verbosity: AgentVerbosity.optional(),
   // The token count at which a NEW Claude worker auto-compacts its conversation. ntwine requests the
   // 1M context window on every dispatch (resolveClaudeLaunchModel), so without this a worker grows
   // toward 1M before it ever compacts — and every turn past 200K re-sends up to 5x the conversation a
@@ -6328,7 +6337,7 @@ export type Settings = z.infer<typeof Settings>
  * because the query cache keeps one `settingsGet` entry per project and a machine setting changed in
  * one is changed in all.
  */
-export const MACHINE_SETTING_KEYS = ["notifications", "localFileOpener", "removeIdleWorktreesDays", "deleteDoneThreadsUntouchedDays", "hiddenQuotaChips"] as const satisfies readonly (keyof Settings)[]
+export const MACHINE_SETTING_KEYS = ["notifications", "localFileOpener", "removeIdleWorktreesDays", "deleteDoneThreadsUntouchedDays", "hiddenQuotaChips", "verbosity"] as const satisfies readonly (keyof Settings)[]
 
 // The new-thread composer's durable choices — MACHINE-wide, one record for every project the server
 // serves (server/dispatch-preferences.ts), because the profile belongs to the operator, not to a

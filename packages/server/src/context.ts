@@ -538,8 +538,8 @@ export function deliverClaudeBrokerWake(deps: {
    */
   boardDir?: string
   row: { session_id: string; model?: string | null; effort?: string | null; permission_mode?: string | null } & Parameters<typeof deadlineSection>[0]
-  /** The operator's Settings, for the floor a row with NO persisted mode cold-resumes at (coldResumePermission). */
-  settings: Pick<Settings, "permissionMode">
+  /** The operator's Settings, for the floor a row with NO persisted mode cold-resumes at (coldResumePermission) and the verbosity preference. */
+  settings: Pick<Settings, "permissionMode" | "verbosity">
   deliveryMessage: string
   /** Retire the live daemon first — see the bridge's followUp contract and needsFreshProcessForLimit. */
   freshProcess?: boolean
@@ -549,7 +549,7 @@ export function deliverClaudeBrokerWake(deps: {
   const { bridge, slug, cwd, row, settings, deliveryMessage, freshProcess } = deps
   const board = { dir: deps.boardDir ?? cwd, workDir: cwd }
   const appendSystemPrompt = [
-    loadWorkerPrompt("claude", deps.capabilities),
+    loadWorkerPrompt("claude", { ...deps.capabilities, verbosity: settings.verbosity }),
     scratchpadOrientation(row.session_id, "claude", workerScratchPath(board, row.session_id)),
     ntwineConfigBlock(board.dir),
     deadlineSection(row),

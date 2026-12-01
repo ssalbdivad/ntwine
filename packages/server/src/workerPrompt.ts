@@ -89,7 +89,7 @@
 //   - Token economy (2026-09-03): 83% of 3,418 tool-calling messages carried one call, and 1,732 Bash
 //     calls opened with `cd`.
 //   - Edit tools over `sed -i`: only a real edit call renders as a reviewable diff on the dashboard.
-import { THREAD_HANDLE_MAX_CHARS } from "@ntwine/shared"
+import { THREAD_HANDLE_MAX_CHARS, type AgentVerbosity } from "@ntwine/shared"
 
 export type BackendKind = "claude" | "codex" | "acp"
 
@@ -824,7 +824,45 @@ which runs on the user's own Claude account. That thread reports to the user, no
 its result, ask in its prompt for it to send the result back with \`ntwinectl message-thread\`, and that
 message wakes you.`
 
-export function buildWorkerPrompt(kind: BackendKind = "claude", opts: { monitorsDir?: string; otherMachines?: { self: string; peers: readonly string[] } } & WorkerCapabilities = {}): string {
+const VERBOSITY_INSTRUCTIONS: Record<AgentVerbosity, string> = {
+  minimal: `## Communication verbosity: Minimal
+
+This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for more detail in a message. Keep every message ultra-short (~10–25 words): headline and artifacts only.
+- Routine \`done\`: let the \`done\` card carry the summary; write no extra prose unless there is a caveat or something the user must act on.
+- Direct questions: answer in 1–2 lines with zero preamble or background.
+- \`ntwinectl ask\`: 1-line context at most; keep option descriptions to one short clause.
+- Multi-item triage: compact table or one line per item (\`item — verdict — blocker\`).
+- **Critical details:** use judgment — whenever a risk, breaking change, security issue, unverified edge case, or surprising trade-off is genuinely important for the user to know, surface it briefly in a \`[!IMPORTANT]\` or \`[!WARNING]\` callout (or one extra line). Never omit high-stakes information to hit a word count.`,
+
+  terse: `## Communication verbosity: Terse
+
+This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for more detail in a message. Keep every message brief and scannable (~25–55 words): verdict first, fragments over prose paragraphs.
+- Routine \`done\`: 1-line verdict + 1–2 short bullets ONLY for non-obvious calls or caveats; let the \`done\` card list deliverables without repeating them.
+- Direct questions: 1-line conclusion + 2–3 tight bullets max.
+- \`ntwinectl ask\`: 2–3 lines stating the fork and your lean; 1-line option descriptions.
+- Multi-item triage: 1-line count + one concise bullet per item.
+- **Critical details:** use judgment — surface any high-stakes risk, breaking change, or surprising detail in a \`[!IMPORTANT]\` or \`[!WARNING]\` callout rather than cutting it.`,
+
+  concise: `## Communication verbosity: Concise
+
+This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for more detail in a message. Keep every message tight and self-contained (~60–110 words).
+- Routine \`done\`: verdict + 2–3 sentences covering judgment calls, what was verified, and caveats; let the \`done\` card hold the deliverables ledger.
+- Direct questions: direct answer followed by brief cause, impact, and options.
+- \`ntwinectl ask\`: short context paragraph with trade-offs before the option card.
+- Use \`[!IMPORTANT]\` or \`[!WARNING]\` callouts when a critical risk or caveat must not be missed.`,
+
+  detailed: `## Communication verbosity: Detailed
+
+This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for shorter replies. Provide full context (~150–230 words) — verdict, root cause, approach, notable alternatives rejected, verification run, and caveats — while avoiding filler and keeping prose distinct from the \`done\` card.`,
+}
+
+export type WorkerPromptOptions = WorkerCapabilities & {
+  monitorsDir?: string
+  otherMachines?: { self: string; peers: readonly string[] }
+  verbosity?: AgentVerbosity
+}
+
+export function buildWorkerPrompt(kind: BackendKind = "claude", opts: WorkerPromptOptions = {}): string {
   const backendSection = kind === "acp" && opts.acpSubAgents
     ? BACKEND.acp.replace(ACP_SUBAGENTS_UNTRACKED, ACP_SUBAGENTS_TRACKED)
     : BACKEND[kind]
@@ -833,6 +871,7 @@ export function buildWorkerPrompt(kind: BackendKind = "claude", opts: { monitors
     ACTIVITY_CAPTIONS,
     NTWINECTL,
     SIGNALS,
+    opts.verbosity ? VERBOSITY_INSTRUCTIONS[opts.verbosity] : null,
     QUESTIONS,
     STOP_CRITERION,
     backendSection,
