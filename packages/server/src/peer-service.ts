@@ -198,6 +198,8 @@ export interface PeerService {
   syncNow(id: string): Promise<PeerSyncStatus>
   /** Nudge background sync after a local thread change (debounced; no-op if no peer opts in). */
   notifyChange(projectId?: string, slug?: string): void
+  /** O(1) check: true while a paired peer currently owns and is actively running this synced thread. */
+  isRemoteThreadActive(slug: string, sessionId: string): boolean
   /**
    * Claim ownership before running a follow-up on a synced thread last active on another machine.
    * Takes over immediately when no agent is actively running there (open, resting, waiting, or stalled);
@@ -1947,6 +1949,31 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         ])
         syncedThreads += uniqueSlugs.size
 
+        // Reconcile remote-active status from the peer's live catalog even when files/rows did not
+        // change — e.g. when a peer's daemon dies mid-turn without writing new transcript bytes, so
+        // `board.ts` drops the remote-active shield and surfaces the real stall instead of spinning.
+        const remoteBySlug = new Map(remoteCatalog.threads.map((t) => [t.slug, t]))
+        let remoteActiveChanged = false
+        for (const rt of remoteCatalog.threads) {
+          if (rt.ownerId !== record.id && !rt.active) continue
+          const rec = syncStore.getThreadSync(ws.key, rt.slug)
+          if (rec && rec.sessionId === rt.sessionId && (rec.ownerPeerId === record.id || rt.active)) {
+            if (syncStore.setRemoteActive(ws.key, rt.slug, rt.active === true)) {
+              remoteActiveChanged = true
+            }
+          }
+        }
+        for (const activeRec of syncStore.listRemoteActiveForProject(ws.key, record.id)) {
+          if (!remoteBySlug.has(activeRec.slug)) {
+            if (syncStore.setRemoteActive(ws.key, activeRec.slug, false)) {
+              remoteActiveChanged = true
+            }
+          }
+        }
+        if (remoteActiveChanged) {
+          ctx.board.refresh()
+        }
+
         if (diff.applyLocalTombstones.length > 0) {
           const deleted = applySyncTombstones({
             scope: ctx.storage.scope,
@@ -2191,7 +2218,9 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       syncedFromWorkDir: rec.syncedFromWorkDir,
       pathNotePending: false,
       partialActive: false,
+      remoteActive: false,
     })
+    if (rec.remoteActive) ctx.board.refresh()
 
     const note = rec.pathNotePending && fromName && fromHome && fromWorkDir
       ? movedNote(fromName, name, [
@@ -2370,6 +2399,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       syncedFromHome: prev?.syncedFromHome,
       syncedFromWorkDir: prev?.syncedFromWorkDir,
       pathNotePending: false,
+      remoteActive: false,
     })
     return { ok: true, needsPull, ownerEpoch: nextOwnerEpoch }
   }
@@ -2476,6 +2506,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         case "unpair":
           store.remove(peer.id)
           syncRuntime.delete(peer.id)
+          syncStore.clearRemoteActiveForPeer(peer.id)
           ensureSyncLoop()
           notifyPeersChanged()
           audit("peerUnpair", "ok", { detail: { peer: peerRef(peer), by: "peer" } })
@@ -2678,6 +2709,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       if (record.url) await call(record, "unpair", {}, { timeoutMs: 5_000 }).catch(() => {})
       store.remove(id)
       syncRuntime.delete(id)
+      syncStore.clearRemoteActiveForPeer(id)
       ensureSyncLoop()
       notifyPeersChanged()
       audit("peerUnpair", "ok", { detail: { peer: peerRef(record), by: "this machine" } })
@@ -2695,6 +2727,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       if (!enabled) {
         syncRuntime.delete(id)
         resyncWanted.delete(id)
+        syncStore.clearRemoteActiveForPeer(id)
       } else {
         syncRuntime.set(id, { enabled: true, state: record.url ? "syncing" : "error", ...(record.url ? {} : { lastError: `No address is saved for ${record.name}` }) })
       }
@@ -2710,6 +2743,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       return syncWithPeer(id)
     },
     notifyChange,
+    isRemoteThreadActive: (slug, sessionId) => syncStore.isRemoteActive(slug, sessionId),
     claimForRun,
     setListener: async (enabled, port) => {
       const config = { enabled, port: port ?? store.listener().port ?? DEFAULT_PEER_PORT }

@@ -2278,6 +2278,7 @@ function sessionThreadView(
   codexTurnLiveness: CodexTurnLivenessReader,
   claudeBrokerDaemonAlive: ClaudeBrokerLivenessReader,
   acpDaemonAlive: AcpDaemonLivenessReader,
+  remoteThreadActive: RemoteThreadActiveReader,
   // This thread's timers, watchers, watches, questions and completion — read once per build by the
   // caller for the whole project and looked up by slug here. See ThreadRegistries above for why.
   registries: ThreadRegistries,
@@ -2416,15 +2417,20 @@ function sessionThreadView(
   // daemon (liveness is the per-session daemon record, resolved live). Either way the (exited + in-flight)
   // pair trips the crash-net so the thread cards as "Stalled" instead of spinning `running` forever —
   // e.g. when a host reboot kills an ACP agent mid-turn and leaves `turn-start` unclosed on disk.
+  //
+  // A synced thread currently running on its owning peer has NO local daemon here — its live process
+  // is on that peer, so local daemon probes must not card it as stalled while the peer reports it active.
+  const remoteActive = remoteThreadActive(row.slug, row.session_id)
   const hasDirectDaemonLiveness = isBrokerClaudeRow(row) || row.backend === "acp"
-  const headlessStalled =
-    row.codex_runtime === "app-server"
-      ? !nativeFailure && appServerTurnStalled(codexLive, tele?.lastActivityAt, nowMs)
-      : isBrokerClaudeRow(row)
-      ? !claudeBrokerDaemonAlive(row.session_id)
-      : row.backend === "acp"
-      ? !acpDaemonAlive(row.session_id)
-      : false
+  const headlessStalled = remoteActive
+    ? false
+    : row.codex_runtime === "app-server"
+    ? !nativeFailure && appServerTurnStalled(codexLive, tele?.lastActivityAt, nowMs)
+    : isBrokerClaudeRow(row)
+    ? !claudeBrokerDaemonAlive(row.session_id)
+    : row.backend === "acp"
+    ? !acpDaemonAlive(row.session_id)
+    : false
   // App-server threads write their rollout synchronously at thread/start, so a transient "no transcript
   // yet" must not degrade a healthy headless thread to the "exited"/stalled crash affordance.
   //
@@ -2454,7 +2460,7 @@ function sessionThreadView(
   const runtime = degradeIfAwaitingAnswer(
     degradeIfNoTranscript(
       deriveRuntime(row.slug, row, storage, tele?.turn, tele?.permPrompt ?? false, headlessStalled, headlessLostWork),
-      isHeadlessRow(row) && !hasDirectDaemonLiveness ? false : tele?.noTranscript,
+      remoteActive || (isHeadlessRow(row) && !hasDirectDaemonLiveness) ? false : tele?.noTranscript,
     ),
     // OUTERMOST on purpose: a stalled/transcript-less worker is a HARDER reading than an open ask (it
     // degrades to "exited", which this leaves alone), so the two never fight. Everything below — the
@@ -2834,12 +2840,17 @@ export type ClaudeBrokerLivenessReader = (sessionId: string) => boolean
 // ClaudeBrokerLivenessReader. Absent (tests / bridge-less server) ⇒ assume alive.
 export type AcpDaemonLivenessReader = (sessionId: string) => boolean
 
+// Whether a synced peer machine currently owns and is actively running this thread (peer-sync.db).
+// Absent ⇒ false (never suppresses local crash detection).
+export type RemoteThreadActiveReader = (slug: string, sessionId: string) => boolean
+
 export interface BoardManagerDeps {
   subscribe?: typeof watcher.subscribe
   now?: () => number
   codexTurnLiveness?: CodexTurnLivenessReader
   claudeBrokerDaemonAlive?: ClaudeBrokerLivenessReader
   acpDaemonAlive?: AcpDaemonLivenessReader
+  remoteThreadActive?: RemoteThreadActiveReader
   /** The pinned Claude runtime's resolved catalogue, read synchronously per build (peekClaudeModels). */
   claudeModels?: () => readonly ClaudeModel[] | undefined
   // Every terminal thread not yet Done, grouped by the thread it was started from (thread-terminals.ts).
@@ -2890,6 +2901,7 @@ export function createBoard(
   const codexTurnLiveness = deps.codexTurnLiveness ?? (() => undefined)
   const claudeBrokerDaemonAlive = deps.claudeBrokerDaemonAlive ?? (() => true)
   const acpDaemonAlive = deps.acpDaemonAlive ?? (() => true)
+  const remoteThreadActive = deps.remoteThreadActive ?? (() => false)
   const claudeModels = deps.claudeModels ?? (() => undefined)
   let cached: BoardSnapshot | null = null
   let parcelSub: watcher.AsyncSubscription | null = null
@@ -3082,6 +3094,7 @@ export function createBoard(
         codexTurnLiveness,
         claudeBrokerDaemonAlive,
         acpDaemonAlive,
+        remoteThreadActive,
         registries,
         github,
         issueBook,
