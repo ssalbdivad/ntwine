@@ -180,6 +180,7 @@ import {
   type OwnWatchView,
   humanGapNote,
   reactionsNote,
+  verbosityNote,
   SetReactionInput,
   SetReactionResult,
   SetOwnReactionInput,
@@ -276,6 +277,7 @@ import { humanMessageText, isHumanMessage, reactionExcerpt, reactionLine, thread
 import { ghInstalled, ghAuthed, ghRepo, gitGithubRemote } from "./github.ts"
 import { createGithubHovercardService } from "./github-hovercard.ts"
 import { resolveLegacyThreadFile, loadWorkerPrompt, workerCapabilities, scratchpadOrientation, ntwineConfigBlock, coldResumePermission, workerDispatchPermission, scratchDirRelPath, workerScratchPath } from "./dispatch.ts"
+import { verbosityPromptBlock } from "./workerPrompt.ts"
 import { backgroundOpStoppable, claudeShellLabel, noticeClaudeShellStopped, stopBackgroundShell } from "./shell-stop.ts"
 import { liveShellBudget, SHELL_BUDGET_MAX_MS } from "./shell-budget.ts"
 import { readCodexModels } from "./backend/codex-models.ts"
@@ -2064,7 +2066,10 @@ export function createRouter(ctx: AppContext) {
           ctx.storage.setPeersTold(input.slug, livePeers.peers)
         }
       }
-      const messageForWorker = [machineNote, peersNote, input.message, reactNote, gapNote].filter((part) => part !== undefined).join("\n\n")
+      // Per-turn verbosity reminder (stripped by stripFollowUpRiders) so back-and-forth turns stay
+      // concise across all backends and setting changes apply immediately to warm sessions.
+      const verbNote = verbosityNote(ctx.getSettings().verbosity)
+      const messageForWorker = [machineNote, peersNote, input.message, reactNote, gapNote, verbNote].filter((part) => part !== undefined).join("\n\n")
       if (row) reopenArchivedThreadForFollowUp(ctx, row)
       // Un-park HERE, above the runtime branches, for the same reason the reopen is here: a broker
       // Claude row and an app-server Codex row both return from their own branch below, so anything
@@ -2182,10 +2187,11 @@ export function createRouter(ctx: AppContext) {
         // rejects an id that is still outstanding, so a replay would surface as an error on the
         // operator's send instead of the no-op it should be.
         const appendSystemPrompt = [
-          loadWorkerPrompt("claude", { ...workerCapabilities(ctx.editors, workDir), verbosity: ctx.getSettings().verbosity }),
+          loadWorkerPrompt("claude", workerCapabilities(ctx.editors, workDir)),
           scratchpadOrientation(row.session_id, "claude", workerScratchPath(ctx.project, row.session_id)),
           ntwineConfigBlock(ctx.project.dir),
           deadlineSection(row),
+          verbosityPromptBlock(ctx.getSettings().verbosity),
         ].filter(Boolean).join("\n\n")
         // Is this thread MID-TURN right now? Sampled BEFORE the bridge call on purpose: a cold resume
         // takes seconds, and by the time it returns the turn this very message started reads as
@@ -4230,10 +4236,11 @@ export function createRouter(ctx: AppContext) {
         // The same cold-resume inputs a follow-up carries: a hibernated daemon is resumed to run the
         // command, and it must come back as the worker it was.
         const appendSystemPrompt = [
-          loadWorkerPrompt("claude", { ...workerCapabilities(ctx.editors, workDir), verbosity: ctx.getSettings().verbosity }),
+          loadWorkerPrompt("claude", workerCapabilities(ctx.editors, workDir)),
           scratchpadOrientation(row.session_id, "claude"),
           ntwineConfigBlock(ctx.project.dir),
           deadlineSection(row),
+          verbosityPromptBlock(ctx.getSettings().verbosity),
         ].filter(Boolean).join("\n\n")
         await bridge.followUp({
           threadSlug: input.slug,

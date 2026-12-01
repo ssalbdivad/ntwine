@@ -30,7 +30,7 @@ import { NTWINE_CLI, NTWINE_MCP, WORKER_DISALLOWED_TOOLS, claudeWorkerEnv, ntwin
 export { WORKER_MAX_WEB_SEARCHES, WORKER_MAX_SUBAGENTS, WORKER_MAX_CONCURRENT_SUBAGENTS } from "./backend/types.ts"
 import { resolveWorkerPluginDir } from "./worker-plugin-dir.ts"
 import { pluginContentDigest, stageStablePluginDir } from "./stable-plugin-path.ts"
-import { buildWorkerPrompt, type WorkerCapabilities } from "./workerPrompt.ts"
+import { buildWorkerPrompt, verbosityPromptBlock, type WorkerCapabilities } from "./workerPrompt.ts"
 import type { EditorBridge } from "./editor-bridge.ts"
 import { pairedMachines } from "./peer-service.ts"
 import { codexSandbox, codexFirstOutputTitleInstructions } from "./backend/codex.ts"
@@ -398,10 +398,11 @@ export function claudeWorkerSystemPrompt(
   extras: ClaudeWorkerSystemPromptExtras = {},
 ): string {
   return [
-    loadWorkerPrompt("claude", { ...extras.capabilities, verbosity: extras.verbosity }),
+    loadWorkerPrompt("claude", extras.capabilities),
     scratchpadOrientation(sessionId, "claude", workerScratchPath(board, sessionId)),
     ntwineConfigBlock(board.dir),
     extras.deadline,
+    verbosityPromptBlock(extras.verbosity),
   ].filter(Boolean).join("\n\n")
 }
 
@@ -1182,7 +1183,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           cleanupDispatchFiles(scratchRel, { argv: [], env: {}, prewrite: [] }, sessionId)
           throw new Error("Codex app-server is unavailable; cannot start this thread. Check that `codex` is installed and its app-server protocol matches the pinned revision (re-pin if you upgraded codex).")
         }
-        const extraSystemPrompt = [scratchpadOrientation(sessionId, kind, scratchPath), ntwineConfigBlock(deps.project.dir), deadlineBlock]
+        const extraSystemPrompt = [scratchpadOrientation(sessionId, kind, scratchPath), ntwineConfigBlock(deps.project.dir), deadlineBlock, verbosityPromptBlock(settings.verbosity)]
           .filter(Boolean).join("\n\n")
         try {
           const spawned = await bridge.spawnDispatch({
@@ -1193,7 +1194,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
             model,
             effort,
             sandbox: codexSandbox(permissionMode) as "read-only" | "workspace-write" | "danger-full-access",
-            baseInstructions: [loadWorkerPrompt("codex", { ...workerCapabilities(deps.editors, workDir), verbosity: settings.verbosity }), extraSystemPrompt].filter(Boolean).join("\n\n"),
+            baseInstructions: [loadWorkerPrompt("codex", workerCapabilities(deps.editors, workDir)), extraSystemPrompt].filter(Boolean).join("\n\n"),
             developerInstructions: codexFirstOutputTitleInstructions(deps.threadNamer?.promptNames(slug) ?? []),
             // No `config` here: the hooks and the reasoning summary are the bridge's to send
             // (codexWorkerThreadConfig), with this start and with every resume after it.
@@ -1259,8 +1260,8 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           cleanupDispatchFiles(scratchRel, { argv: [], env: {}, prewrite: [] }, sessionId)
           throw new Error(!bridge ? "The ACP bridge is unavailable; cannot start this thread." : `An ACP dispatch needs an agent: pick one in the composer (model \`acp:<agent>\`), got ${JSON.stringify(model ?? null)}.`)
         }
-        const caps = { ...workerCapabilities(deps.editors, workDir), ...(agentId === "antigravity" ? { acpSubAgents: true } : {}), verbosity: settings.verbosity }
-        const firstPrompt = [loadWorkerPrompt("acp", caps), scratchpadOrientation(sessionId, kind, scratchPath), ntwineConfigBlock(deps.project.dir), deadlineBlock, prompt]
+        const caps = { ...workerCapabilities(deps.editors, workDir), ...(agentId === "antigravity" ? { acpSubAgents: true } : {}) }
+        const firstPrompt = [loadWorkerPrompt("acp", caps), scratchpadOrientation(sessionId, kind, scratchPath), ntwineConfigBlock(deps.project.dir), deadlineBlock, verbosityPromptBlock(settings.verbosity), prompt]
           .filter(Boolean).join("\n\n")
         try {
           const spawned = await bridge.spawnDispatch({ threadSlug: slug, sessionId, cwd: workDir, agentId, modelId: acpModelIdFromModel(model), effort, permissionMode, prompt: firstPrompt, userText: input.prompt })
@@ -1317,10 +1318,11 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           throw new Error("Claude session broker is unavailable; cannot start this thread.")
         }
         const appendSystemPrompt = [
-          loadWorkerPrompt("claude", { ...workerCapabilities(deps.editors, workDir), verbosity: settings.verbosity }),
+          loadWorkerPrompt("claude", workerCapabilities(deps.editors, workDir)),
           scratchpadOrientation(sessionId, kind, scratchPath),
           ntwineConfigBlock(deps.project.dir),
           deadlineBlock,
+          verbosityPromptBlock(settings.verbosity),
         ].filter(Boolean).join("\n\n")
         // A FORK's opening prompt is sent under a uuid minted here, so the record the CLI writes for it —
         // the first record of this thread's own, below the copied conversation — can be found again.

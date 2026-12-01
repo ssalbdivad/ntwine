@@ -7550,10 +7550,34 @@ export function stripOpenQuestionsNote(text: string): string {
 }
 
 /** Every rider ntwine appends to the worker's copy of a TYPED follow-up, off, in the reverse of the order
- *  the router appends them (the gap note, then the open-questions note). The one call every display and
+ *  the router appends them (verbosity, open-questions, gap, reactions). The one call every display and
  *  match key should make, so a rider added later cannot be stripped in one place and shown in another. */
 export function stripFollowUpRiders(text: string): string {
-  return stripReactionsNote(stripHumanGapNote(stripOpenQuestionsNote(text)))
+  return stripReactionsNote(stripHumanGapNote(stripOpenQuestionsNote(stripVerbosityNote(text))))
+}
+
+// PER-TURN VERBOSITY REMINDER (2026-12-01). The system prompt's verbosity section alone decays over
+// multi-turn back-and-forth threads — especially on ACP, where the contract only rides turn 1 — and
+// never reaches warm threads when the operator changes the setting. A compact one-line rider on each
+// follow-up reinforces the active preset right beside the user's message with zero cache invalidation
+// and is stripped from every displayed bubble by stripFollowUpRiders.
+const VERBOSITY_NOTE_BODY: Record<AgentVerbosity, string> = {
+  minimal: "minimal verbosity — 1–3 short lines (~15–35 words), answer/verdict + key cause only; no mid-turn essays, callout walls, raw internals, or unasked pitches unless asked for detail.",
+  terse: "terse verbosity — ~25–55 words, verdict first, tight fragments; no mid-turn essays or filler unless asked for detail.",
+  concise: "concise verbosity — ~60–110 words, tight and self-contained; keep mid-turn lines to one short phrase unless asked for detail.",
+  detailed: "detailed verbosity — ~150–230 words, full context without filler unless asked for shorter.",
+}
+
+/** One-line verbosity reminder appended to the worker's copy of a follow-up, or undefined when unset. */
+export function verbosityNote(verbosity?: AgentVerbosity): string | undefined {
+  return verbosity ? `✂ ntwine: ${VERBOSITY_NOTE_BODY[verbosity]}` : undefined
+}
+
+const VERBOSITY_NOTE_TAIL = /\n+✂ ntwine: (?:minimal|terse|concise|detailed) verbosity — [^\n]*\.[ \t]*$/
+
+/** Display projection: the human's message without the verbosity rider ntwine appended for the worker. */
+export function stripVerbosityNote(text: string): string {
+  return text.replace(VERBOSITY_NOTE_TAIL, "")
 }
 
 // THE HUMAN'S REACTIONS, TOLD TO THE AGENT ON THEIR NEXT MESSAGE (2026-11-09). A reaction never wakes the

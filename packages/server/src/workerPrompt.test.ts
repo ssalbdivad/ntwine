@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { buildWorkerPrompt, type BackendKind } from "./workerPrompt.ts"
+import { buildWorkerPrompt, verbosityPromptBlock, type BackendKind } from "./workerPrompt.ts"
 
 // The goldens (dispatch.test.ts) pin every byte of the default contract, so a deliberate edit just
 // regenerates them. These tests pin what must SURVIVE a deliberate edit: each rule below has an incident
@@ -264,8 +264,9 @@ test("sub-agent dispatch: each backend's own mechanics, and no child is ever int
   assert.match(claude, /`CronCreate` and `ScheduleWakeup` do not fire here/)
   assert.match(flat("codex"), /never `interrupt_agent` unless the user names that interruption/)
   assert.match(flat("acp"), /let each child finish/)
-  assert.match(flat("acp"), /Never go silent during multi-step work/)
-  assert.match(flat("acp"), /whenever ~6–8 tool calls have passed/)
+  assert.match(flat("acp"), /Never go silent during long multi-step work/)
+  assert.match(flat("acp"), /Mid-turn lines obey the configured verbosity setting/)
+  assert.doesNotMatch(flat("acp"), /Terse-reply rules apply to your final message, not to these mid-turn checkpoints/)
   const agyAcp = buildWorkerPrompt("acp", { acpSubAgents: true }).replace(/\s+/g, " ")
   assert.match(agyAcp, /ntwine tracks your subagents \(`invoke_subagent`\) and swarms \(`swarm`\)/)
   assert.match(agyAcp, /agents: \[<conversationId>\]/)
@@ -273,14 +274,18 @@ test("sub-agent dispatch: each backend's own mechanics, and no child is ever int
   for (const kind of ["codex", "acp"] as const) assert.doesNotMatch(flat(kind), /run_in_background|ntwine:<effort>/, kind)
 })
 
-test("verbosity injects the configured preset across all backends while leaving the default build untouched", () => {
+test("verbosity injects the configured preset at the end across all backends while leaving the default build untouched", () => {
   for (const kind of ALL) {
     assert.doesNotMatch(buildWorkerPrompt(kind), /## Communication verbosity:/, `${kind} default omits verbosity`)
     const minimal = buildWorkerPrompt(kind, { verbosity: "minimal" })
-    assert.match(minimal, /## Communication verbosity: Minimal/, kind)
-    assert.match(minimal, /\[!IMPORTANT\]` or `\[!WARNING\]/, kind)
-    assert.match(buildWorkerPrompt(kind, { verbosity: "terse" }), /## Communication verbosity: Terse/, kind)
-    assert.match(buildWorkerPrompt(kind, { verbosity: "concise" }), /## Communication verbosity: Concise/, kind)
-    assert.match(buildWorkerPrompt(kind, { verbosity: "detailed" }), /## Communication verbosity: Detailed/, kind)
+    assert.match(minimal, /## Communication verbosity: Minimal \(operator override\)/, kind)
+    assert.ok(minimal.endsWith(verbosityPromptBlock("minimal")), `${kind} places verbosity at the end for recency`)
+    assert.match(minimal, /Applies to EVERY message you emit — every back-and-forth reply/, kind)
+    assert.match(minimal, /No mid-turn essays/, kind)
+    assert.match(minimal, /No callout walls or unasked detail/, kind)
+    assert.match(buildWorkerPrompt(kind, { verbosity: "terse" }), /## Communication verbosity: Terse \(operator override\)/, kind)
+    assert.match(buildWorkerPrompt(kind, { verbosity: "concise" }), /## Communication verbosity: Concise \(operator override\)/, kind)
+    assert.match(buildWorkerPrompt(kind, { verbosity: "detailed" }), /## Communication verbosity: Detailed \(operator override\)/, kind)
   }
+  assert.equal(verbosityPromptBlock(undefined), "")
 })

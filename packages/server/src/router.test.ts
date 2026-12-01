@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Hono } from "hono"
 import { mountRouter } from "@ntwine/rpc/server"
-import { type BoardSnapshot, type Settings, type ThreadView, type TranscriptMessage } from "@ntwine/shared"
+import { stripFollowUpRiders, verbosityNote, type BoardSnapshot, type Settings, type ThreadView, type TranscriptMessage } from "@ntwine/shared"
 import type { BoardManager } from "./board.ts"
 import { appendDelivery, parseDeliveryLedger, projectDeliveryLedger } from "./delivery-ledger.ts"
 import { createWakeDeliveryStore } from "./wake-store.ts"
@@ -585,6 +585,27 @@ test("a typed follow-up to a thread with a question open reaches the worker bare
   h.storage.askThreadQuestion({ id: "qst_open0000001", slug, askedAtMs: Date.now(), spec: JSON.stringify({ question: "SQLite or a JSON file?", kind: "question" }) })
   await h.router.followUp.handler({ input: { slug, sessionId: `sid-${slug}`, message: "should we use this thread or the other one?" } })
   assert.deepEqual(sent, ["should we use this thread or the other one?"])
+  h.storage.close()
+})
+
+test("followUp appends the configured verbosity rider for the worker and stripFollowUpRiders removes it", async () => {
+  const h = harness()
+  const slug = "verbosity-followup"
+  h.storage.upsertSession(row(slug))
+  h.storage.setBackend(slug, "codex")
+  h.storage.setCodexRuntime(slug, "app-server")
+  ;(h.ctx as { getSettings: () => Settings }).getSettings = () => ({ permissionMode: "auto", verbosity: "minimal" }) as unknown as Settings
+  const sent: string[] = []
+  ;(h.ctx as { codexAppServer?: unknown }).codexAppServer = {
+    binding: () => ({ state: "active", currentTurnId: null }),
+    turnLiveness: () => undefined,
+    resumeOwnedSession: async () => {},
+    followUp: async ({ text }: { text: string }) => void sent.push(text),
+  }
+  await h.router.followUp.handler({ input: { slug, sessionId: `sid-${slug}`, message: "is everything up to date?" } })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0], `is everything up to date?\n\n${verbosityNote("minimal")}`)
+  assert.equal(stripFollowUpRiders(sent[0]!), "is everything up to date?")
   h.storage.close()
 })
 

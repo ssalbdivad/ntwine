@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { humanGapNote, reactionsNote, stripFollowUpRiders, wakeDeliveryToken } from "@ntwine/shared"
+import { humanGapNote, reactionsNote, stripFollowUpRiders, verbosityNote, wakeDeliveryToken } from "@ntwine/shared"
 import { createStorage } from "./storage.ts"
 import { projectClaudeTranscript } from "./transcript.ts"
 import { humanMessageText, isHumanMessage, reactionExcerpt } from "./thread-reactions.ts"
@@ -14,10 +14,19 @@ test("the reactions line rides the worker's copy and comes back off the human's 
     { emoji: "🎉", excerpt: "It says “shipped” now" },
   ])!
   assert.equal(note, "↩ ntwine: since your last turn the human reacted 👍 on “Fixed the lookup in `resolver.ts`”, 🎉 on “It says \"shipped\" now”.")
-  // Composed in the router's order: the message, this line, then the gap note last.
+  // Composed in the router's order: the message, reactions, gap note, then verbosity rider last.
   const gap = humanGapNote(Date.parse("2026-11-09T15:00:00.000Z"), "2026-11-09T11:00:00.000Z")!
+  const verb = verbosityNote("minimal")!
+  assert.equal(stripFollowUpRiders(`ship it\n\n${note}\n\n${gap}\n\n${verb}`), "ship it")
   assert.equal(stripFollowUpRiders(`ship it\n\n${note}\n\n${gap}`), "ship it")
   assert.equal(stripFollowUpRiders(`ship it\n\n${note}`), "ship it")
+  for (const preset of ["minimal", "terse", "concise", "detailed"] as const) {
+    const v = verbosityNote(preset)!
+    assert.equal(stripFollowUpRiders(`ship it\n\n${v}`), "ship it", `strips ${preset} verbosity rider`)
+    const quotingVerb = `why does ${v} show up here?`
+    assert.equal(stripFollowUpRiders(quotingVerb), quotingVerb, `keeps inline quote of ${preset} rider`)
+  }
+  assert.equal(verbosityNote(undefined), undefined)
   // Prose quoting the line keeps it.
   const quoting = `why does ${note} show up here?`
   assert.equal(stripFollowUpRiders(quoting), quoting)

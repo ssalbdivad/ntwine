@@ -46,7 +46,7 @@ import { createEffortChooser } from "./effort-chooser.ts"
 import { readTranscriptYielding } from "./transcript.ts"
 import { createTailer, defaultLogDir, type Tailer } from "./tailer.ts"
 import { backgroundShellStoppable, stopBackgroundShell } from "./shell-stop.ts"
-import type { WorkerCapabilities } from "./workerPrompt.ts"
+import { verbosityPromptBlock, type WorkerCapabilities } from "./workerPrompt.ts"
 import { createDispatcher, loadWorkerPrompt, workerCapabilities, scratchpadOrientation, ntwineConfigBlock, claudeCliConfig, codexWorkerThreadConfig, resolveNtwineCli, resolveNtwineMcp, workerPluginDir, coldResumePermission, workerDispatchPermission, workerScratchPath, type Dispatcher, type NtwineMcpTarget } from "./dispatch.ts"
 import { deadlineSection } from "./deadline.ts"
 import { createScheduler, type Scheduler, probeIssueReadable, probePrReadable, type PrRef, type PrProbe } from "./scheduler.ts"
@@ -549,10 +549,11 @@ export function deliverClaudeBrokerWake(deps: {
   const { bridge, slug, cwd, row, settings, deliveryMessage, freshProcess } = deps
   const board = { dir: deps.boardDir ?? cwd, workDir: cwd }
   const appendSystemPrompt = [
-    loadWorkerPrompt("claude", { ...deps.capabilities, verbosity: settings.verbosity }),
+    loadWorkerPrompt("claude", deps.capabilities),
     scratchpadOrientation(row.session_id, "claude", workerScratchPath(board, row.session_id)),
     ntwineConfigBlock(board.dir),
     deadlineSection(row),
+    verbosityPromptBlock(settings.verbosity),
   ].filter(Boolean).join("\n\n")
   return bridge.followUp({
     threadSlug: slug,

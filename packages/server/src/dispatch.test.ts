@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join, dirname, isAbsolute } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { DISPATCH_TASK_BANNER_MARKER } from "@ntwine/shared"
-import { buildClaudeCommand, launchableWorkerPluginDir, loadWorkerPrompt, composePrompt, monitorScriptsDir, resolveWorkerPluginDir, scratchDirRelPath, scratchpadOrientation, workerPluginDir, workerScratchPath, ntwineConfigBlock, workerDispatchPermission, WORKER_DISPATCH_PERMISSION } from "./dispatch.ts"
+import { buildClaudeCommand, claudeWorkerSystemPrompt, launchableWorkerPluginDir, loadWorkerPrompt, composePrompt, monitorScriptsDir, resolveWorkerPluginDir, scratchDirRelPath, scratchpadOrientation, workerPluginDir, workerScratchPath, ntwineConfigBlock, workerDispatchPermission, WORKER_DISPATCH_PERMISSION } from "./dispatch.ts"
 import { parseTranscript } from "./transcript.ts"
 import { NTWINE_MCP } from "./backend/types.ts"
 
@@ -233,6 +233,11 @@ test("ntwineConfigBlock composes AFTER the worker contract (override position) i
     .filter(Boolean)
     .join("\n\n")
   assert.ok(system.indexOf("PROJECT-NORM-SENTINEL") > system.indexOf("Defer to the project's own norms"))
+  const withVerbosity = claudeWorkerSystemPrompt(sessionId, { dir, workDir: dir }, { verbosity: "minimal" })
+  assert.ok(
+    withVerbosity.indexOf("## Communication verbosity: Minimal (operator override)") > withVerbosity.indexOf("PROJECT-NORM-SENTINEL"),
+    "operator verbosity overrides NTWINE.md at the end of the system prompt",
+  )
 })
 
 test("artifact worker resolver finds runtime/cc-worker through pnpm's nested module store", () => {

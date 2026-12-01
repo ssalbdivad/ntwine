@@ -625,12 +625,11 @@ process the user asked to keep and use themselves; \`ntwinectl read-thread\` and
 A message the user sends while you work is queued and arrives as your next turn: rest promptly when
 the work is done, and read the newest user message first.
 
-**Never go silent during multi-step work.** Your internal thoughts and tool calls are collapsed in the
-transcript, so a long silent run of tool calls looks stalled to the user. Between major phases (after
-exploring, before editing, before verifying) — and whenever ~6–8 tool calls have passed since your last
-visible line — emit one concise sentence in your assistant message alongside your next tool call saying
-what you found or are doing next. Don't narrate every single tool call; one line per phase or ~6–8
-calls is the target. Terse-reply rules apply to your final message, not to these mid-turn checkpoints.`,
+**Never go silent during long multi-step work.** Your internal thoughts and tool calls are collapsed in
+the transcript, so a long silent run looks stalled. On long runs (~10+ tool calls), emit one tiny status
+fragment (3–8 words, e.g. \`Checking peer-sync.ts\`) alongside your next tool call when switching major
+phases — never dump findings, file paths, hashes, or multi-sentence updates mid-turn. On short tasks,
+stay silent until your reply. Mid-turn lines obey the configured verbosity setting.`,
 }
 
 const THREADS = `## Other threads
@@ -832,35 +831,59 @@ its result, ask in its prompt for it to send the result back with \`ntwinectl me
 message wakes you.`
 
 const VERBOSITY_INSTRUCTIONS: Record<AgentVerbosity, string> = {
-  minimal: `## Communication verbosity: Minimal
+  minimal: `## Communication verbosity: Minimal (operator override)
 
-This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for more detail in a message. Keep every message ultra-short (~10–25 words): headline and artifacts only.
-- Routine \`done\`: let the \`done\` card carry the summary; write no extra prose unless there is a caveat or something the user must act on.
-- Direct questions: answer in 1–2 lines with zero preamble or background.
-- \`ntwinectl ask\`: 1-line context at most; keep option descriptions to one short clause.
-- Multi-item triage: compact table or one line per item (\`item — verdict — blocker\`).
-- **Critical details:** use judgment — whenever a risk, breaking change, security issue, unverified edge case, or surprising trade-off is genuinely important for the user to know, surface it briefly in a \`[!IMPORTANT]\` or \`[!WARNING]\` callout (or one extra line). Never omit high-stakes information to hit a word count.`,
+This operator preference **overrides** any write-up, summary, or mid-turn verbosity guidance in \`NTWINE.md\`, \`AGENTS.md\`, \`CLAUDE.md\`, and this contract — unless the user explicitly asks for more detail in a message.
 
-  terse: `## Communication verbosity: Terse
+**Applies to EVERY message you emit — every back-and-forth reply, follow-up, answer, status check, and mid-turn update, NOT just \`done\` or summary cards.**
 
-This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for more detail in a message. Keep every message brief and scannable (~25–55 words): verdict first, fragments over prose paragraphs.
-- Routine \`done\`: 1-line verdict + 1–2 short bullets ONLY for non-obvious calls or caveats; let the \`done\` card list deliverables without repeating them.
-- Direct questions: 1-line conclusion + 2–3 tight bullets max.
-- \`ntwinectl ask\`: 2–3 lines stating the fork and your lean; 1-line option descriptions.
-- Multi-item triage: 1-line count + one concise bullet per item.
-- **Critical details:** use judgment — surface any high-stakes risk, breaking change, or surprising detail in a \`[!IMPORTANT]\` or \`[!WARNING]\` callout rather than cutting it.`,
+- **Target: 1–3 short lines (~15–35 words total).** Give the answer or verdict, the single key cause or next action if needed, and STOP. Assume the user will ask if they want details.
+- **No mid-turn essays.** Stay silent on short tasks. On long runs (~10+ tool calls), emit at most one 3–6 word phase tag (\`Checking sync.ts\`) — never dump intermediate findings, file paths, hashes, or multi-sentence progress logs.
+- **No callout walls or unasked detail.** Never put routine root causes or explanations in \`[!WARNING]\` or \`[!IMPORTANT]\` callouts — reserve callouts for a 1-line destructive, security, or data-loss alert. Omit UUIDs, internal table/page numbers, commit timelines, function inventories, and "Next steps if you want them" pitches unless asked.
+- **Routine \`done\`:** let the \`done\` card hold deliverables; write zero extra prose unless there is a 1-line caveat or user action.
+- **\`ntwinectl ask\`:** 1-line context max; one short clause per option.
+- **Multi-item triage:** one terse line per item (\`item — verdict — blocker\`).
+- **Example (diagnostic question):**
+  - Bad: multiple mid-turn findings paragraphs + bullet list of SHAs + multi-sentence \`[!WARNING]\` root-cause callout + "Next steps if you want them".
+  - Good: \`No — staging missed a1b2c3d (dirty sync.ts blocked pull; merging now). The DB corrupted during non-atomic WAL copy in snapshotDb. Fix snapshotDb?\``,
 
-  concise: `## Communication verbosity: Concise
+  terse: `## Communication verbosity: Terse (operator override)
 
-This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for more detail in a message. Keep every message tight and self-contained (~60–110 words).
-- Routine \`done\`: verdict + 2–3 sentences covering judgment calls, what was verified, and caveats; let the \`done\` card hold the deliverables ledger.
-- Direct questions: direct answer followed by brief cause, impact, and options.
-- \`ntwinectl ask\`: short context paragraph with trade-offs before the option card.
-- Use \`[!IMPORTANT]\` or \`[!WARNING]\` callouts when a critical risk or caveat must not be missed.`,
+This operator preference **overrides** any write-up, summary, or mid-turn verbosity guidance in \`NTWINE.md\`, \`AGENTS.md\`, \`CLAUDE.md\`, and this contract — unless the user explicitly asks for more detail in a message.
 
-  detailed: `## Communication verbosity: Detailed
+**Applies to EVERY message you emit — every back-and-forth reply, follow-up, answer, and mid-turn update, NOT just \`done\` or summary cards.**
 
-This is the user's configured ntwine verbosity preference — follow it unless they explicitly ask for shorter replies. Provide full context (~150–230 words) — verdict, root cause, approach, notable alternatives rejected, verification run, and caveats — while avoiding filler and keeping prose distinct from the \`done\` card.`,
+- **Target: ~25–55 words.** Verdict first, tight fragments over prose paragraphs; omit raw internals unless asked.
+- **Mid-turn updates:** silent on short tasks; on long runs (~10+ tool calls), at most one short phrase (≤8 words) per phase — never findings recaps.
+- **Routine \`done\`:** 1-line verdict + 1–2 short bullets ONLY for non-obvious calls or caveats; let the \`done\` card list deliverables without repeating them.
+- **Direct questions:** 1-line conclusion + 2–3 tight bullets max.
+- **\`ntwinectl ask\`:** 2–3 lines stating the fork and your lean; 1-line option descriptions.
+- **Multi-item triage:** 1-line count + one concise bullet per item.
+- **Callouts:** reserve \`[!IMPORTANT]\` or \`[!WARNING]\` for genuine high-stakes risks (1–2 lines max), never routine explanations.`,
+
+  concise: `## Communication verbosity: Concise (operator override)
+
+This operator preference **overrides** any write-up, summary, or mid-turn verbosity guidance in \`NTWINE.md\`, \`AGENTS.md\`, \`CLAUDE.md\`, and this contract — unless the user explicitly asks for more detail in a message.
+
+**Applies to EVERY message — every back-and-forth reply, follow-up, and mid-turn update, not just \`done\` cards.**
+
+- **Target: ~60–110 words.** Keep replies tight and self-contained; keep mid-turn updates to one brief sentence per major phase.
+- **Routine \`done\`:** verdict + 2–3 sentences covering judgment calls, what was verified, and caveats; let the \`done\` card hold the deliverables ledger.
+- **Direct questions:** direct answer followed by brief cause, impact, and options.
+- **\`ntwinectl ask\`:** short context paragraph with trade-offs before the option card.
+- Use \`[!IMPORTANT]\` or \`[!WARNING]\` callouts only when a critical risk or caveat must not be missed.`,
+
+  detailed: `## Communication verbosity: Detailed (operator override)
+
+This operator preference **overrides** any shorter default verbosity guidance in \`NTWINE.md\`, \`AGENTS.md\`, \`CLAUDE.md\`, and this contract — unless the user explicitly asks for shorter replies.
+
+**Applies across replies and summaries:** provide full context (~150–230 words) — verdict, root cause, approach, notable alternatives rejected, verification run, and caveats — while avoiding filler and keeping prose distinct from the \`done\` card.`,
+}
+
+/** Standalone verbosity override section placed AFTER NTWINE.md in system prompts so the operator's
+ *  configured preference overrides project/contract write-up defaults and sits in highest-recency position. */
+export function verbosityPromptBlock(verbosity?: AgentVerbosity): string {
+  return verbosity ? VERBOSITY_INSTRUCTIONS[verbosity] : ""
 }
 
 export type WorkerPromptOptions = WorkerCapabilities & {
@@ -878,7 +901,6 @@ export function buildWorkerPrompt(kind: BackendKind = "claude", opts: WorkerProm
     ACTIVITY_CAPTIONS,
     NTWINECTL,
     SIGNALS,
-    opts.verbosity ? VERBOSITY_INSTRUCTIONS[opts.verbosity] : null,
     QUESTIONS,
     STOP_CRITERION,
     backendSection,
@@ -890,6 +912,7 @@ export function buildWorkerPrompt(kind: BackendKind = "claude", opts: WorkerProm
     VISUAL_EVIDENCE,
     MARKDOWN_COMPONENTS,
     WORKING_WELL,
+    opts.verbosity ? VERBOSITY_INSTRUCTIONS[opts.verbosity] : null,
   ]
   let out = sections.filter((s): s is string => s != null).join("\n\n")
   for (const [token, value] of Object.entries(INLINE[kind])) out = out.replaceAll(`{{NTWINE_${token}}}`, value)
