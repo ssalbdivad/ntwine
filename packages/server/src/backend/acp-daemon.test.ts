@@ -12,7 +12,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
-import { acpDaemonRecordPath, acpDaemonSocketPath, daemonAcpHost, liveAcpDaemonRecord, stopAcpDaemon, type AcpHostOptions } from "./acp-host.ts"
+import { acpDaemonRecordPath, acpDaemonSocketPath, daemonAcpHost, liveAcpDaemonRecord, liveAcpDaemonRecordListed, stopAcpDaemon, type AcpHostOptions } from "./acp-host.ts"
 
 const FAKE = fileURLToPath(new URL("./acp.fixtures/fake-acp-agent.mjs", import.meta.url))
 const SESSION = "s1"
@@ -166,5 +166,30 @@ test("acp daemon: a session/prompt finishing after hello but before adopt is del
   } finally {
     await stopAcpDaemon(stateDir, SESSION)
     assert.ok(record)
+  }
+})
+
+test("acp daemon: liveAcpDaemonRecordListed tracks live, absent, and SIGTERM-killed daemons across turns", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "acp-daemon-listed-"))
+  assert.equal(liveAcpDaemonRecordListed(stateDir, SESSION), null, "absent daemon dir returns null")
+  await delay(0)
+
+  const attachment = await daemonAcpHost(options(stateDir))
+  const record = liveAcpDaemonRecord(stateDir, SESSION)!
+  assert.ok(record)
+  try {
+    assert.equal(liveAcpDaemonRecordListed(stateDir, SESSION)?.daemonPid, record.daemonPid, "live daemon is visible via listed cache")
+    assert.equal(liveAcpDaemonRecordListed(stateDir, "missing-session"), null, "unlisted sibling returns null in same turn")
+    attachment.process.kill() // detach client; daemon stays alive
+    await delay(0)
+    assert.equal(liveAcpDaemonRecordListed(stateDir, SESSION)?.daemonPid, record.daemonPid, "detached daemon still reads live")
+
+    // Simulate a reboot / external SIGTERM killing the daemon while detached.
+    process.kill(record.daemonPid, "SIGTERM")
+    await waitForExit(record.daemonPid, 5_000, "the SIGTERM-killed daemon")
+    await delay(0) // new turn resets per-turn readdir cache
+    assert.equal(liveAcpDaemonRecordListed(stateDir, SESSION), null, "dead daemon reads null on next turn")
+  } finally {
+    await stopAcpDaemon(stateDir, SESSION)
   }
 })

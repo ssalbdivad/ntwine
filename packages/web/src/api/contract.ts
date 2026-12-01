@@ -21,7 +21,10 @@ import type {
   PeerPairJoinInput,
   PeerPingResult,
   PeerSetAddressInput,
+  PeerSetSyncInput,
   PeersState,
+  PeerSyncNowInput,
+  PeerSyncStatus,
   PeerView,
   ThreadHandoffInput,
   ThreadHandoffPreview,
@@ -501,6 +504,8 @@ export interface Api {
   peerPairJoin(input: PeerPairJoinInput): Promise<PeerView>
   peerUnpair(input: PeerIdInput): Promise<void>
   peerSetAddress(input: PeerSetAddressInput): Promise<PeerView>
+  peerSetSync(input: PeerSetSyncInput): Promise<PeerView>
+  peerSyncNow(input: PeerSyncNowInput): Promise<PeerSyncStatus>
   peerSetListener(input: PeerListenerInput): Promise<PeerListener>
   peerPing(input: PeerIdInput): Promise<PeerPingResult>
   threadMovePreview(input: ThreadMoveInput): Promise<ThreadMovePreview>
@@ -743,6 +748,8 @@ export const PROCEDURES = {
   peerPairJoin: "mutation",
   peerUnpair: "mutation",
   peerSetAddress: "mutation",
+  peerSetSync: "mutation",
+  peerSyncNow: "mutation",
   peerSetListener: "mutation",
   peerPing: "mutation",
   threadMovePreview: "mutation",

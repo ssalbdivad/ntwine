@@ -2277,6 +2277,7 @@ function sessionThreadView(
   nowMs: number,
   codexTurnLiveness: CodexTurnLivenessReader,
   claudeBrokerDaemonAlive: ClaudeBrokerLivenessReader,
+  acpDaemonAlive: AcpDaemonLivenessReader,
   // This thread's timers, watchers, watches, questions and completion — read once per build by the
   // caller for the whole project and looked up by slug here. See ThreadRegistries above for why.
   registries: ThreadRegistries,
@@ -2411,19 +2412,23 @@ function sessionThreadView(
   const done = supersededDone || providerError ? undefined : registeredDoneFence(registries.done.get(row.slug), rawTele?.lastUserAt, rawTele?.lastToolCallAt, rawTele)
   const tele: SessionTelemetry | undefined = done && failedTele ? { ...failedTele, lastFence: done } : failedTele
   // A headless thread mid-turn with nobody driving it is a crash/stall, not a rest. For codex that is
-  // an app-server that stopped advancing the rollout; for the broker it is a dead ownerless daemon (its
-  // liveness is the daemon record, resolved live). Either way the (exited + in-flight) pair trips the
-  // crash-net so the thread cards as "Stalled" instead of spinning `running` forever.
+  // an app-server that stopped advancing the rollout; for broker Claude and ACP it is a dead detached
+  // daemon (liveness is the per-session daemon record, resolved live). Either way the (exited + in-flight)
+  // pair trips the crash-net so the thread cards as "Stalled" instead of spinning `running` forever —
+  // e.g. when a host reboot kills an ACP agent mid-turn and leaves `turn-start` unclosed on disk.
+  const hasDirectDaemonLiveness = isBrokerClaudeRow(row) || row.backend === "acp"
   const headlessStalled =
     row.codex_runtime === "app-server"
       ? !nativeFailure && appServerTurnStalled(codexLive, tele?.lastActivityAt, nowMs)
       : isBrokerClaudeRow(row)
       ? !claudeBrokerDaemonAlive(row.session_id)
+      : row.backend === "acp"
+      ? !acpDaemonAlive(row.session_id)
       : false
   // App-server threads write their rollout synchronously at thread/start, so a transient "no transcript
   // yet" must not degrade a healthy headless thread to the "exited"/stalled crash affordance.
   //
-  // That guarantee is CODEX's alone, and blanket-suppressing on isHeadlessRow took the broker with it.
+  // That guarantee is CODEX's alone, and blanket-suppressing on isHeadlessRow took broker/ACP with it.
   // A broker claude row writes nothing until the agent processes its first input, so zero transcript
   // bytes past DISCOVERY_GRACE_MS is not a transient — it is precisely the boot failure the tailer has
   // already captured (it sets noTranscript and captureStall together). The headlessStalled probe above
@@ -2433,22 +2438,23 @@ function sessionThreadView(
   // flag away here, and the thread spun `running` for 29 minutes on an agent that never received its
   // opening prompt — until a human archived it by hand.
   // A REST that is not one: the daemon is gone and this thread still tracks a live sub-agent, which an
-  // in-process child of that dead process cannot be. Deliberately BROKER-ONLY. The codex arm of
-  // `headlessStalled` is `appServerTurnStalled`, a mid-turn predicate — a rested rollout stops advancing
-  // by definition, so reusing it here would card every quiet codex thread as crashed. The broker arm is a
-  // direct pid probe, which means exactly what it says at rest as well as mid-turn.
-  const headlessLostWork = isBrokerClaudeRow(row) && headlessStalled && hasUnretiredOwnAgents(tele)
+  // in-process child of that dead process cannot be (both Claude broker and ACP/agy sub-agents die with
+  // their session process). Deliberately excluded for Codex: the codex arm of `headlessStalled` is
+  // `appServerTurnStalled`, a mid-turn predicate — a rested rollout stops advancing by definition, so
+  // reusing it here would card every quiet codex thread as crashed. Direct-daemon rows use a live PID
+  // probe, which means exactly what it says at rest as well as mid-turn.
+  const headlessLostWork = hasDirectDaemonLiveness && headlessStalled && hasUnretiredOwnAgents(tele)
   // The same dead-daemon reading, asked of the DELIVERY ledger instead of the sub-agent map: a send
   // still marked pending/enqueued is a claim that a process is holding it, and that process is gone.
-  // BROKER-ONLY for the reason directly above — the codex arm of `headlessStalled` is a mid-turn
+  // Excluded for Codex for the reason directly above — the codex arm of `headlessStalled` is a mid-turn
   // predicate, and a rested codex thread trips it by definition, which would retire an outstanding
   // rollout send early (8 of 75 measured codex sends took over 60s to materialise; three took minutes
-  // to hours). The broker arm is a direct pid probe and means what it says at rest.
-  const deliveryProcessGone = isBrokerClaudeRow(row) && headlessStalled
+  // to hours). Direct-daemon rows use a live PID probe and mean what they say at rest.
+  const deliveryProcessGone = hasDirectDaemonLiveness && headlessStalled
   const runtime = degradeIfAwaitingAnswer(
     degradeIfNoTranscript(
       deriveRuntime(row.slug, row, storage, tele?.turn, tele?.permPrompt ?? false, headlessStalled, headlessLostWork),
-      isHeadlessRow(row) && !isBrokerClaudeRow(row) ? false : tele?.noTranscript,
+      isHeadlessRow(row) && !hasDirectDaemonLiveness ? false : tele?.noTranscript,
     ),
     // OUTERMOST on purpose: a stalled/transcript-less worker is a HARDER reading than an open ask (it
     // degrades to "exited", which this leaves alone), so the two never fight. Everything below — the
@@ -2824,11 +2830,16 @@ export type CodexTurnLivenessReader = (
 // alive, so a healthy broker row is never falsely carded as a crash.
 export type ClaudeBrokerLivenessReader = (sessionId: string) => boolean
 
+// Whether an ACP session's detached daemon is running right now — the ACP twin of
+// ClaudeBrokerLivenessReader. Absent (tests / bridge-less server) ⇒ assume alive.
+export type AcpDaemonLivenessReader = (sessionId: string) => boolean
+
 export interface BoardManagerDeps {
   subscribe?: typeof watcher.subscribe
   now?: () => number
   codexTurnLiveness?: CodexTurnLivenessReader
   claudeBrokerDaemonAlive?: ClaudeBrokerLivenessReader
+  acpDaemonAlive?: AcpDaemonLivenessReader
   /** The pinned Claude runtime's resolved catalogue, read synchronously per build (peekClaudeModels). */
   claudeModels?: () => readonly ClaudeModel[] | undefined
   // Every terminal thread not yet Done, grouped by the thread it was started from (thread-terminals.ts).
@@ -2878,6 +2889,7 @@ export function createBoard(
   const now = deps.now ?? Date.now
   const codexTurnLiveness = deps.codexTurnLiveness ?? (() => undefined)
   const claudeBrokerDaemonAlive = deps.claudeBrokerDaemonAlive ?? (() => true)
+  const acpDaemonAlive = deps.acpDaemonAlive ?? (() => true)
   const claudeModels = deps.claudeModels ?? (() => undefined)
   let cached: BoardSnapshot | null = null
   let parcelSub: watcher.AsyncSubscription | null = null
@@ -3069,6 +3081,7 @@ export function createBoard(
         nowMs,
         codexTurnLiveness,
         claudeBrokerDaemonAlive,
+        acpDaemonAlive,
         registries,
         github,
         issueBook,

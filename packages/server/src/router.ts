@@ -294,7 +294,10 @@ import {
   PeerPairJoinInput,
   PeerPingResult,
   PeerSetAddressInput,
+  PeerSetSyncInput,
   PeersState,
+  PeerSyncNowInput,
+  PeerSyncStatus,
   PeerView,
   peersAvailableNote,
   ThreadHandoffInput,
@@ -1974,6 +1977,10 @@ export function createRouter(ctx: AppContext) {
       if (hasPendingPermissionChange(row)) {
         throw new Error("Wait for the current permission change to finish before sending a follow-up")
       }
+      // If this thread arrived via full peer sync and was last run on another machine, claim ownership
+      // before opening write-ahead or launching a turn: refuses if a turn is active there, pulls any
+      // last-second delta, and carries a one-time path-mapping note when ownership changes machines.
+      const syncClaim = row && ctx.peers ? await ctx.peers.claimForRun(ctx, row) : undefined
       // The operator's "Restart worker" verb, enforced HERE and not only in the UI that offers it: a
       // stale tab holds a button whose preconditions may have expired since it rendered.
       //
@@ -2031,6 +2038,7 @@ export function createRouter(ctx: AppContext) {
       // writes before it goes out withdraws it and takes the note back, since their words are the direction.
       const moveNote = untoldMoveNote(row?.moved_from) ?? takePendingMoveArrivalNote(ctx.storage.scope, input.slug)
       if (moveNote) markMoveNoteTold(ctx.storage.scope, input.slug)
+      const machineNote = moveNote ?? syncClaim?.note
       // Mid-thread pairing: warm Claude daemons, Codex, and ACP never re-read the dispatch contract, so a
       // machine paired after this thread started rides the next follow-up once as a worker-only note.
       let peersNote: string | undefined
@@ -2047,7 +2055,7 @@ export function createRouter(ctx: AppContext) {
           ctx.storage.setPeersTold(input.slug, livePeers.peers)
         }
       }
-      const messageForWorker = [moveNote, peersNote, input.message, reactNote, gapNote].filter((part) => part !== undefined).join("\n\n")
+      const messageForWorker = [machineNote, peersNote, input.message, reactNote, gapNote].filter((part) => part !== undefined).join("\n\n")
       if (row) reopenArchivedThreadForFollowUp(ctx, row)
       // Un-park HERE, above the runtime branches, for the same reason the reopen is here: a broker
       // Claude row and an app-server Codex row both return from their own branch below, so anything
@@ -8087,6 +8095,19 @@ export function createRouter(ctx: AppContext) {
       output: PeerView,
       handler: async ({ input }) => peerService().setAddress(input.id, input.url),
     }),
+    peerSetSync: mutation({
+      input: PeerSetSyncInput,
+      output: PeerView,
+      handler: async ({ input }) => {
+        refusePublicPairing()
+        return peerService().setSync(input.id, input.enabled)
+      },
+    }),
+    peerSyncNow: mutation({
+      input: PeerSyncNowInput,
+      output: PeerSyncStatus,
+      handler: async ({ input }) => peerService().syncNow(input.id),
+    }),
     peerSetListener: mutation({
       input: PeerListenerInput,
       output: PeerListener,
@@ -8184,10 +8205,22 @@ export function createRouter(ctx: AppContext) {
   for (const name of HUMAN_THREAD_ACTS) {
     const proc = router[name] as { handler: (args: { input: unknown }) => Promise<unknown> }
     const inner = proc.handler
-    proc.handler = (args) => {
+    proc.handler = async (args) => {
       const slug = (args.input as { slug?: unknown } | null)?.slug
       if (typeof slug === "string" && ctx.storage.getSession(slug)) ctx.storage.setInteractedAt(slug, new Date().toISOString())
-      return inner(args)
+      const result = await inner(args)
+      ctx.peers?.notifyChange(ctx.project.id, typeof slug === "string" ? slug : undefined)
+      return result
+    }
+  }
+  for (const name of ["dispatch", "deleteThread"] as const) {
+    const proc = router[name] as { handler: (args: { input: unknown }) => Promise<unknown> }
+    const inner = proc.handler
+    proc.handler = async (args) => {
+      const result = await inner(args)
+      const slug = (args.input as { slug?: unknown } | null)?.slug
+      ctx.peers?.notifyChange(ctx.project.id, typeof slug === "string" ? slug : undefined)
+      return result
     }
   }
   routersByContext.set(ctx, router)

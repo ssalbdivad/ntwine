@@ -1145,7 +1145,10 @@ function createContextUnchecked(opts: ContextOptions, resources: PartialContextR
     codexModels: () => readCodexModels(undefined, opts.codexVersion),
     onChange: () => board.refresh(),
     // A turn that wore a working status gets a rest status even when no reply moved the conversation.
-    onTurnDone: (row) => periodicStatus.onTurnDone(row, { force: liveStatus.onTurnDone(row) }),
+    onTurnDone: (row) => {
+      periodicStatus.onTurnDone(row, { force: liveStatus.onTurnDone(row) })
+      opts.peers?.notifyChange(project.id, row.slug)
+    },
     onTurnActivity: (row) => liveStatus.onActivity(row),
     // The Codex first-output marker is a dispatch-time name like any other: held to the project's
     // uniqueness rule before it persists (thread-names.ts).
@@ -1229,9 +1232,10 @@ function createContextUnchecked(opts: ContextOptions, resources: PartialContextR
     },
     projectTerminals: () => terminalRunner.terminals().map(({ terminal }) => terminal),
     codexTurnLiveness: (slug, sessionId) => codexAppServer?.turnLiveness(slug, sessionId),
-    // Headless-stall signal for a broker row: the ownerless daemon's record. Absent bridge ⇒ default
-    // "alive" so a bridge-less server never falsely crash-cards a broker row (there are none anyway).
+    // Headless-stall signal for a broker or ACP row: the detached daemon's record. Absent bridge ⇒
+    // default "alive" so a bridge-less server never falsely crash-cards a row.
     claudeBrokerDaemonAlive: claudeBroker ? (sessionId) => claudeBroker.isDaemonAlive(sessionId) : undefined,
+    acpDaemonAlive: (sessionId) => acpBridge.isDaemonAlive(sessionId),
     claudeModels: peekClaudeModels,
   })
   resources.board = board

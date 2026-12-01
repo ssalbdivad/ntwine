@@ -16,7 +16,7 @@ import { spawn } from "node:child_process"
 import { createConnection } from "node:net"
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from "node:fs"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { PassThrough, Writable, type Readable } from "node:stream"
 import { StringDecoder } from "node:string_decoder"
 import { resolveDetachedDaemonEntry } from "../detached-daemons.ts"
@@ -133,6 +133,30 @@ export function liveAcpDaemonRecord(stateDir: string, sessionId: string): AcpDae
   if (recordedDaemonIsLive(record.daemonPid, record.processStart, pidAlive)) return record
   try { unlinkSync(acpDaemonRecordPath(stateDir, sessionId)) } catch {}
   return null
+}
+
+// One directory listing per daemon directory per SYNCHRONOUS TURN, mirroring claude-broker-host.ts's
+// `liveBrokerRecordListed`: board assembly probes every ACP row, and almost all historical rows have no
+// record file on disk, so one `readdir` avoids an ENOENT `open` per row.
+let turnListings: Map<string, ReadonlySet<string> | null> | undefined
+function recordListed(recordPath: string): boolean {
+  if (!turnListings) {
+    turnListings = new Map()
+    queueMicrotask(() => { turnListings = undefined })
+  }
+  const dir = dirname(recordPath)
+  let names = turnListings.get(dir)
+  if (names === undefined) {
+    try { names = new Set(readdirSync(dir)) } catch { names = null }
+    turnListings.set(dir, names)
+  }
+  return names !== null && names.has(basename(recordPath))
+}
+
+/** `liveAcpDaemonRecord`, for a caller probing many sessions at once (board assembly): an unlisted
+ *  record is answered from the turn's directory listing without opening it. */
+export function liveAcpDaemonRecordListed(stateDir: string, sessionId: string): AcpDaemonRecord | null {
+  return recordListed(acpDaemonRecordPath(stateDir, sessionId)) ? liveAcpDaemonRecord(stateDir, sessionId) : null
 }
 
 /** Every live daemon under this state dir, for a boot-time reattach sweep. */
