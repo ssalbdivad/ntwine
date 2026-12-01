@@ -905,6 +905,54 @@ describe("opt-in full peer thread sync", () => {
     assert.equal(mac.repoCtx.storage.getSession(parentSlug)?.seen_at, readLater)
     assert.equal(mac.repoCtx.storage.getSpinoff(spinoffId)?.remote_waiting, 1, "metadata sync from replica must not disarm remote_waiting")
     assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
+
+    // 6. Replica-initiated metadata push when the owner has newer remote spinoff state (settled first
+    //    spinoff plus a newly dispatched second spinoff unseen by the replica): `pushSingleThread` must
+    //    honor `mergedAhead: true` by pulling merged metadata back once so both sides converge in one sync.
+    const spinoffId2 = "spn_remote_sync_02"
+    const settledAtMs = Date.parse("2026-11-30T11:06:00.000Z")
+    mac.repoCtx.storage.updateRemoteSpinoff(spinoffId, {
+      remoteState: "done",
+      remoteWaiting: false,
+      remoteSummary: "Linux build passed",
+      remoteSettledAt: settledAtMs,
+    })
+    mac.repoCtx.storage.insertRemoteSpinoff({
+      id: spinoffId2,
+      parentSlug,
+      instructions: "Run follow-up verification on desktop",
+      createdAtMs: settledAtMs,
+      childSlug: "handoff-remote-child-2",
+      peerId: desktopId,
+      peerName: "desktop",
+      remoteProject: "ntwine-proj",
+      remoteHandle: "handoff-remote-child-2",
+      waiting: true,
+    })
+    const readEvenLater = "2026-11-30T11:07:00.000Z"
+    desktop.repoCtx.storage.db
+      .prepare("UPDATE session SET seen_at = ?, last_read_at = ? WHERE project_id = ? AND slug = ?")
+      .run(readEvenLater, readEvenLater, desktop.repoId, parentSlug)
+
+    const deskPushSync = await desktop.service.syncNow(macId)
+    assert.equal(deskPushSync.state, "synced")
+    assert.equal(mac.repoCtx.storage.getSession(parentSlug)?.seen_at, readEvenLater)
+    assert.equal(mac.repoCtx.storage.getSpinoff(spinoffId)?.remote_settled_at, settledAtMs)
+    assert.equal(mac.repoCtx.storage.getSpinoff(spinoffId2)?.remote_waiting, 1, "owner keeps second remote spinoff waiting")
+
+    const deskFirstAfter = desktop.repoCtx.storage.getSpinoff(spinoffId)
+    assert.equal(deskFirstAfter?.remote_settled_at, settledAtMs, "replica pulls back owner's settled spinoff after mergedAhead push")
+    assert.equal(deskFirstAfter?.remote_summary, "Linux build passed")
+    const deskSecondAfter = desktop.repoCtx.storage.getSpinoff(spinoffId2)
+    assert.ok(deskSecondAfter, "replica pulls back owner's newly dispatched remote spinoff after mergedAhead push")
+    assert.equal(deskSecondAfter.remote_waiting, 0, "replica never arms remote_waiting on pulled-back spinoff")
+
+    const steadyDeskAfter = await desktop.service.syncNow(macId)
+    assert.equal(steadyDeskAfter.state, "synced")
+    assert.equal(steadyDeskAfter.transferredBytes, 0, "replica sync must converge to 0 bytes immediately after mergedAhead push")
+    const steadyMacAfter = await mac.service.syncNow(desktopId)
+    assert.equal(steadyMacAfter.state, "synced")
+    assert.equal(steadyMacAfter.transferredBytes, 0, "owner sync must also transfer 0 bytes after convergence")
   })
 
   it("takes over immediately when the peer thread is stalled, idle-open, or waiting on human input, and interrupts on forceTakeover", async () => {
