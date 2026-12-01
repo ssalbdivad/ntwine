@@ -7,6 +7,7 @@ import { hostname, networkInterfaces, tmpdir } from "node:os"
 import { basename, isAbsolute, join, resolve } from "node:path"
 import {
   Backend,
+  isDirectSubAgent,
   parseHandoffOrigin,
   remoteSpinoffContext,
   Settings,
@@ -260,6 +261,8 @@ type ThreadActivityState = {
   active: boolean
   /** True ONLY while an agent is actively executing right now (not waiting on a human, not stalled, not idle). */
   activelyRunning: boolean
+  /** True while a live daemon is parked on a human approval or question prompt. */
+  waitingOnHuman: boolean
 }
 
 /**
@@ -1548,12 +1551,12 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   }
 
   function threadRuntimeActivity(ctx: AppContext, row: SessionRow): ThreadActivityState {
-    if (isHeldRow(row)) return { active: false, activelyRunning: false }
-    if (moving.has(`${ctx.project.id}:${row.slug}`)) return { active: true, activelyRunning: false }
+    if (isHeldRow(row)) return { active: false, activelyRunning: false, waitingOnHuman: false }
+    if (moving.has(`${ctx.project.id}:${row.slug}`)) return { active: true, activelyRunning: false, waitingOnHuman: false }
     if (row.archived === 1 || row.state === "archived" || row.exited === 1) {
-      return { active: false, activelyRunning: false }
+      return { active: false, activelyRunning: false, waitingOnHuman: false }
     }
-    if (!isHeadlessRow(row)) return { active: false, activelyRunning: false }
+    if (!isHeadlessRow(row)) return { active: false, activelyRunning: false, waitingOnHuman: false }
 
     const telemetry = ctx.tailer.get(row.slug)
     const acpOpening = row.backend === "acp" && ctx.acpBridge?.isOpening?.(row.session_id) === true
@@ -1569,16 +1572,16 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         || acpLive?.turnActive === true
         || (acpLive?.queued ?? 0) > 0
         || ctx.acpBridge.isAgentAlive(row.slug, row.session_id)
-      if (!acpAlive) return { active: false, activelyRunning: false }
+      if (!acpAlive) return { active: false, activelyRunning: false, waitingOnHuman: false }
     }
     if (isBrokerClaudeRow(row) && ctx.claudeBroker && !ctx.claudeBroker.isDaemonAlive(row.session_id)) {
-      return { active: false, activelyRunning: false }
+      return { active: false, activelyRunning: false, waitingOnHuman: false }
     }
     if (isAppServerCodex(row) && ctx.codexAppServer) {
       const nativeFailure = Boolean(codexLive?.providerError && !codexLive.providerError.retrying && !codexLive.bridgeTurn)
       const codexStalled = !nativeFailure && appServerTurnStalled(codexLive, telemetry?.lastActivityAt, Date.now())
       if (!codexLive?.bridgeTurn && codexBgExecs === 0 && (nativeFailure || codexStalled || !codexLive)) {
-        return { active: false, activelyRunning: false }
+        return { active: false, activelyRunning: false, waitingOnHuman: false }
       }
     }
 
@@ -1590,7 +1593,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         sessionId: row.session_id,
       }).length
     } catch {
-      return { active: true, activelyRunning: false }
+      return { active: true, activelyRunning: false, waitingOnHuman: false }
     }
 
     const block = restingBlock({ row, telemetry, pendingInteractions })
@@ -1602,10 +1605,17 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       || block === "awaiting-a-human"
       || block === "pending-approval"
 
-    const hasLiveWork =
-      block === "sub-agents"
+    // Read direct running sub-agents and shells directly off telemetry: restingBlock short-circuits
+    // on `turn !== "idle"` (so it would miss a running child while the parent waits on a permission
+    // prompt) and counts stale/rested children (which should protect background sync, not block
+    // immediate takeover as if an agent were actively executing).
+    const hasRunningSubAgent = Boolean(telemetry?.subAgents?.some((a) => isDirectSubAgent(a) && a.state === "running"))
+    const hasRunningBgShell = Boolean(telemetry?.bgShells?.some((sh) => sh.state === "running"))
+    const hasActiveBackgroundWork = hasRunningSubAgent || hasRunningBgShell || codexBgExecs > 0
+    const hasSyncProtectedWork =
+      hasActiveBackgroundWork
+      || block === "sub-agents"
       || block === "background-shells"
-      || codexBgExecs > 0
 
     let turnLive = false
     if (row.backend === "acp") {
@@ -1626,16 +1636,16 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     const hasPendingWakes = pendingWakes(ctx.storage.db, ctx.project.id, row.slug, Number.isFinite(answeredAt) ? answeredAt : undefined) > 0
 
     const active =
-      hasLiveWork
+      hasSyncProtectedWork
       || turnLive
       || pendingInteractions > 0
       || telemetry?.permPrompt === true
       || telemetry?.pendingAsk !== undefined
       || hasPendingWakes
 
-    const activelyRunning = hasLiveWork || (turnLive && !waitingOnHuman)
+    const activelyRunning = hasActiveBackgroundWork || (turnLive && !waitingOnHuman)
 
-    return { active, activelyRunning }
+    return { active, activelyRunning, waitingOnHuman }
   }
 
   /** True while a thread has live work, a pending human approval, or a queued wake.
@@ -1663,7 +1673,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   /** Interrupt any active turn and stop/retire the local daemon before handing ownership to a peer.
    *  Used on sync-claim when the thread is idle/waiting/stalled (cleans up warm daemons or dangling
    *  permission prompts) and when the human explicitly confirmed an interrupt-and-takeover. */
-  async function stopAndRetireForTakeover(ctx: AppContext, row: SessionRow): Promise<boolean> {
+  async function stopAndRetireForTakeover(ctx: AppContext, row: SessionRow, opts?: { waitingOnHuman?: boolean }): Promise<boolean> {
     let stopped = false
     if (row.backend === "acp") {
       const acp = ctx.acpBridge
@@ -1671,7 +1681,10 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         const live = acp.turnLiveness(row.slug, row.session_id)
         const hadTurn = live?.turnActive === true
         const wasAlive = hadTurn || acp.isOpening?.(row.session_id) === true || acp.isAgentAlive(row.slug, row.session_id)
-        if (hadTurn && typeof acp.interruptTurn === "function") {
+        // Skip interruptTurn when parked on a human permission prompt: interruptTurn waits up to 15s
+        // without retiring pending permission RPCs, whereas releaseSession immediately cancels the
+        // permission, notifies session/cancel, closes the connection, and stops the daemon.
+        if (hadTurn && !opts?.waitingOnHuman && typeof acp.interruptTurn === "function") {
           await acp.interruptTurn(row.slug, row.session_id)
           stopped = true
         }
@@ -2117,6 +2130,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     // Another machine ran the last turn on this synced thread: verify whether an agent is actively running
     // there right now. When it is idle, waiting, or stalled, claim immediately; when an agent is actively
     // executing, refuse with PeerRunningError unless the human confirmed forceTakeover.
+    let claimedOwnerEpoch: number | undefined
     const ownerPeer = store.get(rec.ownerPeerId)
     if (ownerPeer?.syncThreads && ownerPeer.url) {
       try {
@@ -2136,8 +2150,9 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
             filesKey: localDigest,
             ...(opts?.forceTakeover ? { force: true } : {}),
           },
-          { timeoutMs: opts?.forceTakeover ? 25_000 : 4_000, acts: true },
-        ) as { ok?: boolean; needsPull?: boolean } | null
+          { timeoutMs: opts?.forceTakeover ? 25_000 : 8_000, acts: true },
+        ) as { ok?: boolean; needsPull?: boolean; ownerEpoch?: number } | null
+        if (typeof claimed?.ownerEpoch === "number") claimedOwnerEpoch = claimed.ownerEpoch
         // Pull any last-second turns (or the full conversation DB after a partial active sync) before launching locally.
         if (claimed?.needsPull || rec.partialActive) {
           await pullSingleThread(ownerPeer, ctx, ws, row.slug, false).catch(() => {})
@@ -2154,7 +2169,12 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       }
     }
 
-    const nextEpoch = rec.ownerEpoch + 1
+    const freshRec = syncStore.getThreadSync(ws.key, row.slug)
+    const nextEpoch = Math.max(
+      rec.ownerEpoch + 1,
+      freshRec?.sessionId === row.session_id ? freshRec.ownerEpoch : 0,
+      claimedOwnerEpoch ?? 0,
+    )
     const fromName = rec.syncedFromPeerName ?? rec.ownerPeerName
     const fromHome = rec.syncedFromHome
     const fromWorkDir = rec.syncedFromWorkDir
@@ -2317,13 +2337,14 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     if (moving.has(`${ctx.project.id}:${row.slug}`)) {
       throw new Error(`This thread is currently being moved on ${name}; try again in a moment`)
     }
-    if (!force && threadRuntimeActivity(ctx, row).activelyRunning) {
+    const activity = threadRuntimeActivity(ctx, row)
+    if (!force && activity.activelyRunning) {
       throw new PeerRefusal(
         `This thread is actively running on ${name}`,
         THREAD_RUNNING_ON_PEER_CODE,
       )
     }
-    const stopped = await stopAndRetireForTakeover(ctx, row)
+    const stopped = await stopAndRetireForTakeover(ctx, row, { waitingOnHuman: activity.waitingOnHuman })
     // Check if our files moved past what the claiming machine last synced so it can pull the final delta.
     // Always request a pull after stopping/interrupting a live daemon so freshly flushed transcript or DB
     // bytes written since the last sync cycle arrive before the peer opens its next turn.
@@ -2336,20 +2357,21 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     const needsPull = force || stopped || (ownFilesKey.length > 0 && ownFilesKey !== remoteFilesKey)
     // Mark that the peer is taking ownership so we won't stomp its upcoming turn.
     const prev = syncStore.getThreadSync(ws.key, slug)
+    const nextOwnerEpoch = (prev?.ownerEpoch ?? 1) + 1
     syncStore.upsertThreadSync({
       projectKey: ws.key,
       slug,
       sessionId: row.session_id,
       ownerPeerId: peer.id,
       ownerPeerName: peer.name,
-      ownerEpoch: (prev?.ownerEpoch ?? 1) + 1,
+      ownerEpoch: nextOwnerEpoch,
       syncedFromPeerId: prev?.syncedFromPeerId,
       syncedFromPeerName: prev?.syncedFromPeerName,
       syncedFromHome: prev?.syncedFromHome,
       syncedFromWorkDir: prev?.syncedFromWorkDir,
       pathNotePending: false,
     })
-    return { ok: true, needsPull }
+    return { ok: true, needsPull, ownerEpoch: nextOwnerEpoch }
   }
 
   // ---- inbound ----

@@ -991,10 +991,13 @@ describe("opt-in full peer thread sync", () => {
     // Hand ownership back to Desktop.
     await desktop.service.claimForRun(desktop.repoCtx, deskRow)
 
-    // 3. Waiting on human permission prompt (daemon alive, turn paused for human): Mac takes over immediately.
+    // 3. Waiting on human permission prompt (daemon alive, turn paused for human): Mac takes over immediately
+    //    and releases the ACP session directly without waiting on interruptTurn.
     desktop.activeSlugs.add(slug)
     desktop.telemetryOverrides.set(slug, { turn: "in-flight", permPrompt: true })
+    const interruptsBeforeWaiting = desktop.interruptedSlugs.length
     await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.equal(desktop.interruptedSlugs.length, interruptsBeforeWaiting, "waiting-on-permission ACP takeover must skip interruptTurn and release directly")
     assert.equal(desktop.activeSlugs.has(slug), false, "parked daemon waiting on approval should be released on takeover")
     desktop.telemetryOverrides.delete(slug)
 
@@ -1061,12 +1064,24 @@ describe("opt-in full peer thread sync", () => {
     desktop.telemetryOverrides.delete(claudeSlug)
     await desktop.service.claimForRun(desktop.repoCtx, deskClaudeRow)
 
-    // Live Claude daemon with direct sub-agent running (even alongside pendingQuestion): requires forceTakeover.
+    // Live Claude daemon with only a stale sub-agent (no active agent running): takes over immediately.
     desktop.warmDaemons.add(claudeSlug)
     desktop.telemetryOverrides.set(claudeSlug, {
       turn: "idle",
-      pendingQuestion: true,
-      subAgents: [{ id: "child-1", state: "running" }],
+      subAgents: [{ id: "child-stale", state: "stale" }],
+    })
+    await mac.service.claimForRun(mac.repoCtx, macClaudeRow)
+    assert.equal(desktop.warmDaemons.has(claudeSlug), false, "stale sub-agent must not block immediate takeover")
+    desktop.telemetryOverrides.delete(claudeSlug)
+    await desktop.service.claimForRun(desktop.repoCtx, deskClaudeRow)
+
+    // Live Claude daemon paused on a permission prompt while a direct sub-agent is actively running:
+    // restingBlock short-circuits on `turn !== "idle"`, so telemetry must still detect the running child.
+    desktop.warmDaemons.add(claudeSlug)
+    desktop.telemetryOverrides.set(claudeSlug, {
+      turn: "in-flight",
+      permPrompt: true,
+      subAgents: [{ id: "child-live", state: "running" }],
     })
     await assert.rejects(
       mac.service.claimForRun(mac.repoCtx, macClaudeRow),
@@ -1075,5 +1090,9 @@ describe("opt-in full peer thread sync", () => {
     await mac.service.claimForRun(mac.repoCtx, macClaudeRow, { forceTakeover: true })
     assert.equal(desktop.warmDaemons.has(claudeSlug), false, "forceTakeover must release live Claude broker daemon")
     desktop.telemetryOverrides.delete(claudeSlug)
+
+    // Subsequent sync after takeover must converge cleanly (ownerEpoch never regresses behind peer).
+    assert.equal((await mac.service.syncNow(desktopId)).state, "synced")
+    assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
   })
 })
