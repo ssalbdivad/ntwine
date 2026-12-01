@@ -17,6 +17,7 @@ import {
   type PeerPairCode,
   type PeerPingResult,
   type PeersState,
+  type PeerSyncStatus,
   type PeerView,
   type RemoteHandoffOrigin,
   type RemoteHandoffState,
@@ -58,9 +59,24 @@ import {
   peersFilePath,
   peerView,
   seenRequestsPath,
+  syncCachePath,
   type PeerRecord,
   type PeerStore,
 } from "./peer-store.ts"
+import { openPeerSyncStore } from "./peer-sync-store.ts"
+import {
+  applySyncTombstones,
+  applyThreadSync,
+  buildProjectCatalog,
+  haveFilesForThread,
+  packThreadSync,
+  parseSyncManifest,
+  planSyncDiff,
+  type SyncCatalogTombstone,
+  type SyncHaveFile,
+  type SyncProjectCatalog,
+  type SyncProjectInfo,
+} from "./peer-sync.ts"
 import { cwdSlug, workDirOf } from "./project.ts"
 import { isHeldRow, type SessionRow, type ThreadSpinoffRow } from "./storage.ts"
 import { restingBlock, type RestingBlock } from "./thread-hibernation.ts"
@@ -73,6 +89,7 @@ import {
   markMovedAway,
   markMoveNoteTold,
   moveArrivalMessage,
+  movedNote,
   untoldMoveNote,
   movableBackendOf,
   setMovedTo,
@@ -123,6 +140,10 @@ export interface PeerServiceDeps {
   codexHome?: string
   /** Start the network listener when the saved setting says so. Off in tests unless asked. */
   startListener?: boolean
+  /** Start the background thread-sync loop when any peer opts in. Off in tests unless asked. */
+  startSync?: boolean
+  /** Background thread-sync interval in ms (default 15s). */
+  syncIntervalMs?: number
   /** Fired whenever peers or the network listener change so every open tab refreshes its peer list. */
   onPeersChanged?: () => void
 }
@@ -149,6 +170,16 @@ export interface PeerService {
   join(url: string, code: string): Promise<PeerView>
   unpair(id: string): Promise<void>
   setAddress(id: string, url: string): PeerView
+  setSync(id: string, enabled: boolean): PeerView
+  syncNow(id: string): Promise<PeerSyncStatus>
+  /** Nudge background sync after a local thread change (debounced; no-op if no peer opts in). */
+  notifyChange(projectId?: string, slug?: string): void
+  /**
+   * Claim ownership before running a follow-up on a synced thread last active on another machine.
+   * Refuses if the thread is currently running on that peer; pulls any un-synced tail; offline-tolerant.
+   * Returns an optional one-time worker path-mapping note when ownership switched machines.
+   */
+  claimForRun(ctx: AppContext, row: SessionRow): Promise<{ note?: string }>
   setListener(enabled: boolean, port?: number): Promise<PeerListener>
   ping(id: string): Promise<PeerPingResult>
   preview(ctx: AppContext, slug: string, peerId: string): Promise<ThreadMovePreview>
@@ -186,7 +217,17 @@ class UnconfirmedError extends Error {}
  * The other machine's own sealed `{ ok: false }`: it authenticated, so it is the other machine saying it
  * did not act. The ONLY failure a move may treat as "nothing happened there" and undo its stamp on.
  */
-class PeerRefusal extends Error {}
+class PeerRefusal extends Error {
+  readonly code?: string
+  constructor(message: string, code?: string) {
+    super(message)
+    if (code) this.code = code
+  }
+}
+
+const SYNC_NOT_ENABLED_CODE = "sync-not-enabled"
+const DEFAULT_SYNC_INTERVAL_MS = 15_000
+const SYNC_NUDGE_DEBOUNCE_MS = 1_500
 
 /**
  * No answer at all to a request that acts on nothing (a preview, a ping): the connection failed or timed
@@ -366,9 +407,17 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   const key: PeerKeyPair = loadOrCreatePeerKey(deps.home)
   const selfId = peerIdOf(key.publicKey)
   const name = deps.name ?? machineName()
-  const store: PeerStore = openPeerStore(deps.storePath ?? peersFilePath(deps.home))
+  const storeFile = deps.storePath ?? peersFilePath(deps.home)
+  const store: PeerStore = openPeerStore(storeFile)
   const codes = createPairCodes()
-  const seen = openSeenRequests(seenRequestsPath(deps.storePath ?? peersFilePath(deps.home)))
+  const seen = openSeenRequests(seenRequestsPath(storeFile))
+  const syncStore = openPeerSyncStore(syncCachePath(storeFile))
+  const syncRuntime = new Map<string, PeerSyncStatus>()
+  const inFlightSync = new Map<string, Promise<PeerSyncStatus>>()
+  const resyncWanted = new Set<string>()
+  let syncInterval: ReturnType<typeof setInterval> | undefined
+  let syncNudgeTimer: ReturnType<typeof setTimeout> | undefined
+  let closed = false
   /** Threads leaving or coming back right now, `<projectId>:<slug>`, to what running them would be refused with. */
   const moving = new Map<string, string>()
   /**
@@ -382,7 +431,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   let listener: { server: Server; port: number } | undefined
   let listenerError: string | undefined
 
-  const audit = (action: "peerPair" | "peerUnpair" | "threadMoveOut" | "threadMoveIn" | "threadHandoffOut" | "threadHandoffIn", outcome: "ok" | "refused", fields: { error?: string; project?: { id: string | null; dir: string | null }; thread?: string; detail?: Record<string, unknown> }) =>
+  const audit = (action: "peerPair" | "peerUnpair" | "threadMoveOut" | "threadMoveIn" | "threadHandoffOut" | "threadHandoffIn" | "threadSync", outcome: "ok" | "refused", fields: { error?: string; project?: { id: string | null; dir: string | null }; thread?: string; detail?: Record<string, unknown> }) =>
     recordAudit(deps.audit, () => ({
       action,
       outcome,
@@ -465,7 +514,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         ? `${peer.name} refused this machine: ${text}`
         : `${peer.name} answered ${response.status} at ${peer.url}${text ? ` (${text})` : ""}`)
     }
-    let head: { ok?: boolean; result?: unknown; error?: string; unconfirmed?: boolean }
+    let head: { ok?: boolean; result?: unknown; error?: string; unconfirmed?: boolean; code?: string }
     let blob: Buffer
     try {
       const framed = unframeMessage(sent.openResponse(body))
@@ -479,7 +528,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       const message = head.error ?? `${peer.name} refused`
       // Sealed, but the other machine saying it cannot tell yet (the same move still arriving there).
       if (options.acts && head.unconfirmed === true) throw new UnconfirmedError(message)
-      throw options.acts ? new PeerRefusal(message) : new Error(message)
+      const err = new PeerRefusal(message, typeof head.code === "string" ? head.code : undefined)
+      throw options.acts ? err : Object.assign(new Error(message), ...(err.code ? [{ code: err.code }] : []))
     }
     return { result: head.result, blob }
   }
@@ -1390,6 +1440,733 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     return { ok: false }
   }
 
+  // ---- opt-in full thread sync ----
+
+  function syncStatusOf(record: PeerRecord): PeerSyncStatus {
+    if (!record.syncThreads) return { enabled: false, state: "off" }
+    const runtime = syncRuntime.get(record.id)
+    if (runtime) return { ...runtime, enabled: true }
+    return { enabled: true, state: "synced" }
+  }
+
+  function setSyncStatus(peerId: string, next: PeerSyncStatus): PeerSyncStatus {
+    syncRuntime.set(peerId, next)
+    notifyPeersChanged()
+    return next
+  }
+
+  type LocalSyncWorkspace = {
+    id: string
+    path: string
+    name: string
+    key: string
+    identities: string[]
+    home: boolean
+  }
+
+  function listSyncWorkspaces(): LocalSyncWorkspace[] {
+    const out: LocalSyncWorkspace[] = []
+    for (const entry of deps.workspaces()) {
+      if (entry.stale || !existsSync(entry.path)) continue
+      if (isHomeWorkspace(entry.id)) {
+        out.push({ id: entry.id, path: entry.path, name: entry.name ?? "Home", key: "home", identities: ["home"], home: true })
+        continue
+      }
+      const cached = identityCache.get(entry.path)
+      const ids = cached && Date.now() - cached.at < 60_000 ? cached.ids : remoteIdentities(entry.path)
+      identityCache.set(entry.path, { at: Date.now(), ids })
+      if (ids.length === 0) continue
+      out.push({ id: entry.id, path: entry.path, name: entry.name ?? basename(entry.path), key: ids[0]!, identities: ids, home: false })
+    }
+    return out
+  }
+
+  function matchSyncWorkspace(identities: readonly string[], homeFlag: boolean): LocalSyncWorkspace | undefined {
+    const workspaces = listSyncWorkspaces()
+    if (homeFlag) return workspaces.find((w) => w.home)
+    const wanted = new Set(identities)
+    return workspaces.find((w) => !w.home && w.identities.some((id) => wanted.has(id)))
+  }
+
+  function syncProjectInfoFor(ctx: AppContext, ws: LocalSyncWorkspace): SyncProjectInfo {
+    return {
+      id: ctx.project.id,
+      key: ws.key,
+      name: ctx.project.name,
+      dir: ctx.project.dir,
+      workDir: workDirOf(ctx.project),
+      stateDir: ctx.project.stateDir,
+      home: ws.home,
+    }
+  }
+
+  function syncWorkspaceForCtx(ctx: AppContext): LocalSyncWorkspace | undefined {
+    if (isHomeWorkspace(ctx.project.id)) {
+      return { id: ctx.project.id, path: workDirOf(ctx.project), name: ctx.project.name, key: "home", identities: ["home"], home: true }
+    }
+    const workDir = workDirOf(ctx.project)
+    const ids = remoteIdentities(workDir)
+    if (ids.length === 0) return undefined
+    return { id: ctx.project.id, path: workDir, name: ctx.project.name, key: ids[0]!, identities: ids, home: false }
+  }
+
+  /** True only while a thread has a live turn, sub-agent, background shell, pending approval, or undelivered input.
+   *  Resting threads with open questions or done cards return false so they sync immediately. */
+  function isThreadActive(ctx: AppContext, row: SessionRow): boolean {
+    if (isHeldRow(row)) return false
+    if (moving.has(`${ctx.project.id}:${row.slug}`)) return true
+    let pendingInteractions = 0
+    try {
+      pendingInteractions = ctx.storage.interactions.listPending({
+        projectId: ctx.project.id,
+        threadSlug: row.slug,
+        sessionId: row.session_id,
+      }).length
+    } catch {
+      return true
+    }
+    const telemetry = ctx.tailer.get(row.slug)
+    const block = restingBlock({ row, telemetry, pendingInteractions })
+    if (
+      block === "turn-in-flight" ||
+      block === "sub-agents" ||
+      block === "background-shells" ||
+      block === "undelivered-input" ||
+      block === "pending-approval"
+    ) {
+      return true
+    }
+    if (row.backend === "acp") {
+      const live = ctx.acpBridge?.turnLiveness(row.slug, row.session_id)
+      if (live && (live.turnActive || live.queued > 0)) return true
+    }
+    if (row.backend === "codex") {
+      if (ctx.codexAppServer?.turnLiveness(row.slug, row.session_id)?.bridgeTurn) return true
+      if ((ctx.codexAppServer?.backgroundExecs(row.slug, row.session_id).length ?? 0) > 0) return true
+    }
+    const answeredAt = Date.parse(telemetry?.lastAssistantAt ?? "")
+    if (pendingWakes(ctx.storage.db, ctx.project.id, row.slug, Number.isFinite(answeredAt) ? answeredAt : undefined) > 0) {
+      return true
+    }
+    return false
+  }
+
+  async function retireIdleDaemon(ctx: AppContext, row: SessionRow): Promise<void> {
+    if (row.backend === "acp") {
+      if (ctx.acpBridge?.isAgentAlive(row.slug, row.session_id)) {
+        ctx.acpBridge.releaseSession(row.slug, row.session_id, "session-deleted")
+        for (let waited = 0; waited < 3_000 && ctx.acpBridge.isAgentAlive(row.slug, row.session_id); waited += 100) {
+          await new Promise((done) => setTimeout(done, 100))
+        }
+      }
+    } else if (ctx.claudeBroker?.retireDaemon({ threadSlug: row.slug, sessionId: row.session_id })) {
+      for (let waited = 0; waited < 3_000 && ctx.claudeBroker.isDaemonAlive(row.session_id); waited += 100) {
+        await new Promise((done) => setTimeout(done, 100))
+      }
+    }
+  }
+
+  function requireSyncEnabledForPeer(peer: PeerRecord): void {
+    const current = store.get(peer.id)
+    if (!current?.syncThreads) {
+      throw new PeerRefusal(`${name} has not turned on thread sync with ${peer.name}`, SYNC_NOT_ENABLED_CODE)
+    }
+  }
+
+  async function applyIncomingSyncBlob(
+    ctx: AppContext,
+    ws: LocalSyncWorkspace,
+    peer: PeerRecord,
+    blob: Buffer,
+  ): Promise<{ ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean } | { needFullFiles: true; reason: string } | { skipped: true; reason: string }> {
+    let unpacked
+    try {
+      unpacked = await unpackBundle(blob)
+    } catch (error) {
+      throw new Error(error instanceof BundleError ? error.message : "Synced thread bundle could not be read")
+    }
+    const manifest = parseSyncManifest(unpacked.manifest)
+    if (!manifest) throw new Error("Synced thread bundle is malformed")
+    const projInfo = syncProjectInfoFor(ctx, ws)
+    const result = await applyThreadSync({
+      scope: ctx.storage.scope,
+      project: projInfo,
+      bucket: cwdSlug(projInfo.workDir),
+      home: deps.home,
+      selfId,
+      selfName: name,
+      peer: { id: peer.id, name: peer.name },
+      syncStore,
+      isLocalActive: (row) => isThreadActive(ctx, row),
+      beforeReplaceFiles: (row) => retireIdleDaemon(ctx, row),
+      manifest,
+      files: unpacked.files,
+      ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
+      ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
+    })
+    if ("refused" in result) throw new Error(result.refused)
+    if ("ok" in result) {
+      try {
+        ctx.board.refresh()
+        void ctx.board.rebuild().catch(() => {})
+        ctx.tailer.nudge?.()
+        ctx.transcriptChange.emit([result.slug])
+      } catch (error) {
+        log.warn("peer", `board refresh failed after syncing @${result.slug}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return result
+  }
+
+  async function pullSingleThread(
+    record: PeerRecord,
+    ctx: AppContext,
+    ws: LocalSyncWorkspace,
+    slug: string,
+    metadataOnly: boolean,
+  ): Promise<{ bytes: number; applied: boolean }> {
+    const fetchAndApply = async (haveFiles: Record<string, SyncHaveFile>, metaOnly: boolean) => {
+      const pulled = await exchange(
+        record,
+        "sync-pull",
+        { identities: ws.identities, home: ws.home, slug, haveFiles, metadataOnly: metaOnly },
+        { timeoutMs: 5 * 60_000 },
+      )
+      const applied = await applyIncomingSyncBlob(ctx, ws, record, pulled.blob)
+      return { bytes: pulled.blob.length, applied }
+    }
+    const initialHave = metadataOnly ? {} : haveFilesForThread(syncStore, ws.key, slug)
+    const first = await fetchAndApply(initialHave, metadataOnly)
+    if ("needFullFiles" in first.applied) {
+      const retry = await fetchAndApply({}, false)
+      return { bytes: first.bytes + retry.bytes, applied: "ok" in retry.applied }
+    }
+    return { bytes: first.bytes, applied: "ok" in first.applied }
+  }
+
+  async function pushSingleThread(
+    record: PeerRecord,
+    ctx: AppContext,
+    ws: LocalSyncWorkspace,
+    slug: string,
+    metadataOnly: boolean,
+  ): Promise<{ bytes: number; applied: boolean }> {
+    const projInfo = syncProjectInfoFor(ctx, ws)
+    const row = ctx.storage.getSession(slug)
+    if (!row) return { bytes: 0, applied: false }
+    const bucket = transcriptBucket(ctx, row.session_id)
+
+    const sendWithHave = async (haveFiles: Record<string, SyncHaveFile>, metaOnly: boolean) => {
+      const packed = packThreadSync({
+        db: ctx.storage.db,
+        project: projInfo,
+        bucket,
+        slug,
+        home: deps.home,
+        selfId,
+        selfName: name,
+        syncStore,
+        isThreadActive: (r) => isThreadActive(ctx, r),
+        haveFiles,
+        metadataOnly: metaOnly,
+        ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
+        ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
+      })
+      const resp = await call(
+        record,
+        "sync-push",
+        { identities: ws.identities, home: ws.home, slug },
+        { blob: packed.blob, timeoutMs: 5 * 60_000, acts: true },
+      ) as { ok?: boolean; needFullFiles?: boolean; skipped?: boolean } | null
+      return { bytes: packed.blob.length, resp }
+    }
+
+    let haveFiles: Record<string, SyncHaveFile> = {}
+    if (!metadataOnly) {
+      const remoteHave = await call(
+        record,
+        "sync-have",
+        { identities: ws.identities, home: ws.home, slug },
+        { timeoutMs: 15_000 },
+      ) as { haveFiles?: Record<string, SyncHaveFile> } | null
+      if (remoteHave?.haveFiles && typeof remoteHave.haveFiles === "object") {
+        haveFiles = remoteHave.haveFiles
+      }
+    }
+
+    const first = await sendWithHave(haveFiles, metadataOnly)
+    if (first.resp?.needFullFiles) {
+      const retry = await sendWithHave({}, false)
+      return { bytes: first.bytes + retry.bytes, applied: retry.resp?.ok === true }
+    }
+    return { bytes: first.bytes, applied: first.resp?.ok === true }
+  }
+
+  async function runSyncCycle(peerId: string): Promise<PeerSyncStatus> {
+    const record = store.get(peerId)
+    if (!record || !record.syncThreads) {
+      syncRuntime.delete(peerId)
+      return { enabled: false, state: "off" }
+    }
+    if (!record.url) {
+      return setSyncStatus(peerId, {
+        enabled: true,
+        state: "error",
+        lastError: `No address is saved for ${record.name}`,
+      })
+    }
+
+    const prev = syncRuntime.get(peerId)
+    setSyncStatus(peerId, {
+      ...prev,
+      enabled: true,
+      state: "syncing",
+      lastError: undefined,
+    })
+
+    let totalTransferredBytes = 0
+    let syncedThreads = 0
+    let pulledCount = 0
+    let pushedCount = 0
+    let tombstonesApplied = 0
+    let threadErrors = 0
+    let firstThreadError: string | undefined
+
+    try {
+      const localWorkspaces = listSyncWorkspaces()
+      const descriptors = localWorkspaces.map((ws) => ({ identities: ws.identities, home: ws.home }))
+      const remoteResp = await call(
+        record,
+        "sync-catalog",
+        { projects: descriptors },
+        { timeoutMs: 60_000 },
+      ) as { projects?: SyncProjectCatalog[] } | null
+
+      const remoteProjects = Array.isArray(remoteResp?.projects) ? remoteResp.projects : []
+      for (const remoteCatalog of remoteProjects) {
+        if (closed) break
+        const ws = matchSyncWorkspace(remoteCatalog.identities, remoteCatalog.home)
+        if (!ws) continue
+        const ctx = await deps.openProject(ws.id)
+        if (!ctx) continue
+        const projInfo = syncProjectInfoFor(ctx, ws)
+        const localCatalog = buildProjectCatalog({
+          db: ctx.storage.db,
+          project: projInfo,
+          bucketOf: (sid) => transcriptBucket(ctx, sid),
+          home: deps.home,
+          selfId,
+          selfName: name,
+          syncStore,
+          isThreadActive: (row) => isThreadActive(ctx, row),
+          identities: ws.identities,
+          ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
+          ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
+        })
+
+        const diff = planSyncDiff({ local: localCatalog, remote: remoteCatalog, selfId, peerId: record.id })
+        const uniqueSlugs = new Set([
+          ...localCatalog.threads.map((t) => t.slug),
+          ...remoteCatalog.threads.map((t) => t.slug),
+        ])
+        syncedThreads += uniqueSlugs.size
+
+        if (diff.applyLocalTombstones.length > 0) {
+          const deleted = applySyncTombstones({
+            scope: ctx.storage.scope,
+            projectKey: ws.key,
+            syncStore,
+            tombstones: diff.applyLocalTombstones,
+            isLocalActive: (row) => isThreadActive(ctx, row),
+            forgetSession: (slug) => ctx.storage.forgetSession(slug),
+          })
+          tombstonesApplied += deleted.length
+          if (deleted.length > 0) {
+            ctx.board.refresh()
+            void ctx.board.rebuild().catch(() => {})
+          }
+        }
+
+        if (diff.pushTombstones.length > 0) {
+          await call(
+            record,
+            "sync-tombstones",
+            { identities: ws.identities, home: ws.home, tombstones: diff.pushTombstones },
+            { timeoutMs: 30_000, acts: true },
+          ).catch(() => {})
+          tombstonesApplied += diff.pushTombstones.length
+        }
+
+        for (const item of diff.pull) {
+          if (closed) break
+          try {
+            const res = await pullSingleThread(record, ctx, ws, item.slug, item.metadataOnly)
+            totalTransferredBytes += res.bytes
+            if (res.applied) pulledCount++
+          } catch (error) {
+            threadErrors++
+            firstThreadError ??= `@${item.slug}: ${error instanceof Error ? error.message : String(error)}`
+            log.warn("peer", `sync pull @${item.slug} from ${record.name} failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+
+        for (const item of diff.push) {
+          if (closed) break
+          try {
+            const res = await pushSingleThread(record, ctx, ws, item.slug, item.metadataOnly)
+            totalTransferredBytes += res.bytes
+            if (res.applied) pushedCount++
+          } catch (error) {
+            threadErrors++
+            firstThreadError ??= `@${item.slug}: ${error instanceof Error ? error.message : String(error)}`
+            log.warn("peer", `sync push @${item.slug} to ${record.name} failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      }
+
+      if (pulledCount > 0 || pushedCount > 0 || tombstonesApplied > 0 || threadErrors > 0) {
+        audit("threadSync", threadErrors > 0 && pulledCount + pushedCount === 0 ? "refused" : "ok", {
+          ...(firstThreadError ? { error: firstThreadError } : {}),
+          detail: {
+            peer: peerRef(record),
+            pulled: pulledCount,
+            pushed: pushedCount,
+            tombstones: tombstonesApplied,
+            transferredBytes: totalTransferredBytes,
+            syncedThreads,
+            errors: threadErrors,
+          },
+        })
+      }
+
+      const finalStatus: PeerSyncStatus = {
+        enabled: true,
+        peerEnabled: true,
+        state: threadErrors > 0 && pulledCount + pushedCount === 0 ? "error" : "synced",
+        lastSyncAt: new Date().toISOString(),
+        syncedThreads,
+        transferredBytes: totalTransferredBytes,
+        ...(firstThreadError ? { lastError: firstThreadError } : {}),
+      }
+      return setSyncStatus(peerId, finalStatus)
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === SYNC_NOT_ENABLED_CODE) {
+        return setSyncStatus(peerId, {
+          ...prev,
+          enabled: true,
+          peerEnabled: false,
+          state: "waiting-for-peer",
+          lastError: undefined,
+        })
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      return setSyncStatus(peerId, {
+        ...prev,
+        enabled: true,
+        state: "error",
+        lastError: message,
+      })
+    }
+  }
+
+  function syncWithPeer(peerId: string): Promise<PeerSyncStatus> {
+    const existing = inFlightSync.get(peerId)
+    if (existing) {
+      resyncWanted.add(peerId)
+      return existing
+    }
+    const task = runSyncCycle(peerId).finally(() => {
+      inFlightSync.delete(peerId)
+      if (!closed && resyncWanted.delete(peerId) && store.get(peerId)?.syncThreads) {
+        void syncWithPeer(peerId)
+      }
+    })
+    inFlightSync.set(peerId, task)
+    return task
+  }
+
+  function syncAllEnabledPeers(): void {
+    if (closed) return
+    for (const peer of store.list()) {
+      if (peer.syncThreads && peer.url) void syncWithPeer(peer.id)
+    }
+  }
+
+  function ensureSyncLoop(): void {
+    if (closed || deps.startSync === false) return
+    const anyEnabled = store.list().some((peer) => peer.syncThreads)
+    if (anyEnabled && !syncInterval) {
+      const intervalMs = deps.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS
+      if (intervalMs > 0) {
+        syncInterval = setInterval(() => syncAllEnabledPeers(), intervalMs)
+        syncInterval.unref?.()
+      }
+    } else if (!anyEnabled && syncInterval) {
+      clearInterval(syncInterval)
+      syncInterval = undefined
+    }
+  }
+
+  function notifyChange(_projectId?: string, _slug?: string): void {
+    if (closed || deps.startSync === false) return
+    if (!store.list().some((peer) => peer.syncThreads && peer.url)) return
+    if (syncNudgeTimer) return
+    syncNudgeTimer = setTimeout(() => {
+      syncNudgeTimer = undefined
+      syncAllEnabledPeers()
+    }, SYNC_NUDGE_DEBOUNCE_MS)
+    syncNudgeTimer.unref?.()
+  }
+
+  async function claimForRun(ctx: AppContext, row: SessionRow): Promise<{ note?: string }> {
+    const ws = syncWorkspaceForCtx(ctx)
+    if (!ws) return {}
+    const anySync = store.list().some((peer) => peer.syncThreads)
+    const rec = syncStore.getThreadSync(ws.key, row.slug)
+    if (!rec || rec.sessionId !== row.session_id) {
+      if (anySync) {
+        syncStore.upsertThreadSync({
+          projectKey: ws.key,
+          slug: row.slug,
+          sessionId: row.session_id,
+          ownerPeerId: selfId,
+          ownerPeerName: name,
+          ownerEpoch: 1,
+          pathNotePending: false,
+        })
+      }
+      return {}
+    }
+
+    if (rec.ownerPeerId === selfId) {
+      if (!rec.pathNotePending) return {}
+      syncStore.markPathNoteDelivered(ws.key, row.slug)
+      const note = rec.syncedFromPeerName && rec.syncedFromHome && rec.syncedFromWorkDir
+        ? movedNote(rec.syncedFromPeerName, name, [
+            { from: rec.syncedFromWorkDir, to: workDirOf(ctx.project) },
+            { from: rec.syncedFromHome, to: deps.home },
+          ])
+        : undefined
+      return note ? { note } : {}
+    }
+
+    // Another machine ran the last turn on this synced thread: verify it isn't running there right now.
+    const ownerPeer = store.get(rec.ownerPeerId)
+    if (ownerPeer?.syncThreads && ownerPeer.url) {
+      try {
+        const localFiles = syncStore.listCachedFiles(ws.key, row.slug)
+        const localDigest = localFiles
+          .map((f) => `${f.root}\0${f.rel}\0${f.originSize}\0${f.originSha256}`)
+          .sort()
+          .join("\n")
+        const claimed = await call(
+          ownerPeer,
+          "sync-claim",
+          { identities: ws.identities, home: ws.home, slug: row.slug, sessionId: row.session_id, filesKey: localDigest },
+          { timeoutMs: 4_000, acts: true },
+        ) as { ok?: boolean; needsPull?: boolean } | null
+        // Pull any last-second turns from the previous owner before launching locally.
+        if (claimed?.needsPull) {
+          await pullSingleThread(ownerPeer, ctx, ws, row.slug, false).catch(() => {})
+        }
+      } catch (error) {
+        // Only a sealed refusal from the peer (e.g. turn actively running there) blocks local continuation;
+        // an unreachable/offline peer lets the human continue working locally offline.
+        if (error instanceof PeerRefusal && error.code !== SYNC_NOT_ENABLED_CODE) {
+          throw new Error(error.message)
+        }
+      }
+    }
+
+    const nextEpoch = rec.ownerEpoch + 1
+    const fromName = rec.syncedFromPeerName ?? rec.ownerPeerName
+    const fromHome = rec.syncedFromHome
+    const fromWorkDir = rec.syncedFromWorkDir
+    syncStore.upsertThreadSync({
+      projectKey: ws.key,
+      slug: row.slug,
+      sessionId: row.session_id,
+      ownerPeerId: selfId,
+      ownerPeerName: name,
+      ownerEpoch: nextEpoch,
+      syncedFromPeerId: rec.syncedFromPeerId,
+      syncedFromPeerName: rec.syncedFromPeerName,
+      syncedFromHome: rec.syncedFromHome,
+      syncedFromWorkDir: rec.syncedFromWorkDir,
+      pathNotePending: false,
+    })
+
+    const note = rec.pathNotePending && fromName && fromHome && fromWorkDir
+      ? movedNote(fromName, name, [
+          { from: fromWorkDir, to: workDirOf(ctx.project) },
+          { from: fromHome, to: deps.home },
+        ])
+      : undefined
+    return note ? { note } : {}
+  }
+
+  // ---- inbound sync handlers ----
+
+  async function onSyncCatalog(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    requireSyncEnabledForPeer(peer)
+    const requested = Array.isArray(args.projects) ? args.projects : []
+    const projects: SyncProjectCatalog[] = []
+    const seenIds = new Set<string>()
+    for (const raw of requested) {
+      if (!raw || typeof raw !== "object") continue
+      const item = raw as { identities?: unknown; home?: unknown }
+      const identities = Array.isArray(item.identities) ? item.identities.filter((id): id is string => typeof id === "string") : []
+      const homeFlag = item.home === true
+      const ws = matchSyncWorkspace(identities, homeFlag)
+      if (!ws || seenIds.has(ws.id)) continue
+      seenIds.add(ws.id)
+      const ctx = await deps.openProject(ws.id)
+      if (!ctx) continue
+      const projInfo = syncProjectInfoFor(ctx, ws)
+      projects.push(
+        buildProjectCatalog({
+          db: ctx.storage.db,
+          project: projInfo,
+          bucketOf: (sid) => transcriptBucket(ctx, sid),
+          home: deps.home,
+          selfId,
+          selfName: name,
+          syncStore,
+          isThreadActive: (row) => isThreadActive(ctx, row),
+          identities: ws.identities,
+          ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
+          ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
+        }),
+      )
+    }
+    return { projects }
+  }
+
+  async function resolveSyncTarget(peer: PeerRecord, args: Record<string, unknown>): Promise<{ ctx: AppContext; ws: LocalSyncWorkspace; slug: string }> {
+    requireSyncEnabledForPeer(peer)
+    const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
+    const homeFlag = args.home === true
+    const slug = typeof args.slug === "string" ? args.slug : ""
+    if (!slug) throw new Error("malformed sync request")
+    const ws = matchSyncWorkspace(identities, homeFlag)
+    if (!ws) throw new Error(`${name} has no matching project for this sync request`)
+    const ctx = await deps.openProject(ws.id)
+    if (!ctx) throw new Error(`${name} could not open ${ws.name}`)
+    return { ctx, ws, slug }
+  }
+
+  async function onSyncHave(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    const { ws, slug } = await resolveSyncTarget(peer, args)
+    return { haveFiles: haveFilesForThread(syncStore, ws.key, slug) }
+  }
+
+  async function onSyncPull(peer: PeerRecord, args: Record<string, unknown>): Promise<{ result: unknown; blob: Buffer }> {
+    const { ctx, ws, slug } = await resolveSyncTarget(peer, args)
+    const row = ctx.storage.getSession(slug)
+    if (!row) throw new Error(`${name} has no thread @${slug}`)
+    const projInfo = syncProjectInfoFor(ctx, ws)
+    const rawHave = args.haveFiles && typeof args.haveFiles === "object" ? args.haveFiles as Record<string, SyncHaveFile> : {}
+    const packed = packThreadSync({
+      db: ctx.storage.db,
+      project: projInfo,
+      bucket: transcriptBucket(ctx, row.session_id),
+      slug,
+      home: deps.home,
+      selfId,
+      selfName: name,
+      syncStore,
+      isThreadActive: (r) => isThreadActive(ctx, r),
+      haveFiles: rawHave,
+      metadataOnly: args.metadataOnly === true,
+      ...(deps.agyHome ? { agyHome: deps.agyHome } : {}),
+      ...(deps.codexHome ? { codexHome: deps.codexHome } : {}),
+    })
+    return {
+      result: {
+        slug,
+        skippedFiles: packed.skippedFiles,
+        appendedFiles: packed.appendedFiles,
+        transferredBytes: packed.transferredBytes,
+      },
+      blob: packed.blob,
+    }
+  }
+
+  async function onSyncPush(peer: PeerRecord, args: Record<string, unknown>, blob: Buffer): Promise<unknown> {
+    const { ctx, ws } = await resolveSyncTarget(peer, args)
+    if (arriving) throw notYet(`${name} is busy importing another thread`)
+    const token = `sync:${randomUUID()}`
+    arriving = token
+    try {
+      const result = await applyIncomingSyncBlob(ctx, ws, peer, blob)
+      return result
+    } finally {
+      if (arriving === token) arriving = undefined
+    }
+  }
+
+  async function onSyncTombstones(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    requireSyncEnabledForPeer(peer)
+    const identities = Array.isArray(args.identities) ? args.identities.filter((id): id is string => typeof id === "string") : []
+    const homeFlag = args.home === true
+    const ws = matchSyncWorkspace(identities, homeFlag)
+    if (!ws) return { deleted: 0 }
+    const ctx = await deps.openProject(ws.id)
+    if (!ctx) return { deleted: 0 }
+    const tombstones = Array.isArray(args.tombstones) ? args.tombstones as SyncCatalogTombstone[] : []
+    const deleted = applySyncTombstones({
+      scope: ctx.storage.scope,
+      projectKey: ws.key,
+      syncStore,
+      tombstones,
+      isLocalActive: (row) => isThreadActive(ctx, row),
+      forgetSession: (slug) => ctx.storage.forgetSession(slug),
+    })
+    if (deleted.length > 0) {
+      ctx.board.refresh()
+      void ctx.board.rebuild().catch(() => {})
+    }
+    return { deleted: deleted.length }
+  }
+
+  async function onSyncClaim(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
+    const { ctx, ws, slug } = await resolveSyncTarget(peer, args)
+    const sessionId = typeof args.sessionId === "string" ? args.sessionId : ""
+    const row = ctx.storage.getSession(slug)
+    if (!row || (sessionId && row.session_id !== sessionId)) {
+      return { ok: true }
+    }
+    if (isThreadActive(ctx, row)) {
+      throw new Error(`This thread is currently running on ${name}; wait for it to rest before continuing there`)
+    }
+    await retireIdleDaemon(ctx, row)
+    // Check if our files moved past what the claiming machine last synced so it can pull the final delta.
+    const remoteFilesKey = typeof args.filesKey === "string" ? args.filesKey : ""
+    const localFiles = syncStore.listCachedFiles(ws.key, slug)
+    const ownFilesKey = localFiles
+      .map((f) => `${f.root}\0${f.rel}\0${f.originSize}\0${f.originSha256}`)
+      .sort()
+      .join("\n")
+    const needsPull = ownFilesKey.length > 0 && ownFilesKey !== remoteFilesKey
+    // Mark that the peer is taking ownership so we won't stomp its upcoming turn.
+    const prev = syncStore.getThreadSync(ws.key, slug)
+    syncStore.upsertThreadSync({
+      projectKey: ws.key,
+      slug,
+      sessionId: row.session_id,
+      ownerPeerId: peer.id,
+      ownerPeerName: peer.name,
+      ownerEpoch: (prev?.ownerEpoch ?? 1) + 1,
+      syncedFromPeerId: prev?.syncedFromPeerId,
+      syncedFromPeerName: prev?.syncedFromPeerName,
+      syncedFromHome: prev?.syncedFromHome,
+      syncedFromWorkDir: prev?.syncedFromWorkDir,
+      pathNotePending: false,
+    })
+    return { ok: true, needsPull }
+  }
+
   // ---- inbound ----
 
   let readingBodies = 0
@@ -1475,8 +2252,24 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           return reply({ ok: true, result: await onHandoffStatus(peer, args) })
         case "handoff-update":
           return reply({ ok: true, result: await onHandoffUpdate(peer, args) })
+        case "sync-catalog":
+          return reply({ ok: true, result: await onSyncCatalog(peer, args) })
+        case "sync-have":
+          return reply({ ok: true, result: await onSyncHave(peer, args) })
+        case "sync-pull": {
+          const pulled = await onSyncPull(peer, args)
+          return reply({ ok: true, result: pulled.result }, pulled.blob)
+        }
+        case "sync-push":
+          return reply({ ok: true, result: await onSyncPush(peer, args, blob) })
+        case "sync-tombstones":
+          return reply({ ok: true, result: await onSyncTombstones(peer, args) })
+        case "sync-claim":
+          return reply({ ok: true, result: await onSyncClaim(peer, args) })
         case "unpair":
           store.remove(peer.id)
+          syncRuntime.delete(peer.id)
+          ensureSyncLoop()
           notifyPeersChanged()
           audit("peerUnpair", "ok", { detail: { peer: peerRef(peer), by: "peer" } })
           return reply({ ok: true, result: {} })
@@ -1485,7 +2278,13 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       }
     } catch (error) {
       const unconfirmed = (error as { unconfirmed?: unknown } | null)?.unconfirmed === true
-      return reply({ ok: false, error: error instanceof Error ? error.message : String(error), ...(unconfirmed ? { unconfirmed: true } : {}) })
+      const code = error instanceof PeerRefusal && error.code ? error.code : undefined
+      return reply({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        ...(unconfirmed ? { unconfirmed: true } : {}),
+        ...(code ? { code } : {}),
+      })
     }
   }
 
@@ -1604,6 +2403,12 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
 
   const saved = store.listener()
   if (deps.startListener !== false && saved.enabled) void startListener(saved.port)
+  ensureSyncLoop()
+  if (deps.startSync !== false && store.list().some((peer) => peer.syncThreads && peer.url)) {
+    // Brief warm-up before first automatic sync so initial boot finishes first.
+    const bootTimer = setTimeout(() => syncAllEnabledPeers(), 2_000)
+    bootTimer.unref?.()
+  }
 
   const paired = (): PairedMachines => ({ self: name, peers: store.list().map((record) => record.name) })
   livePaired = paired
@@ -1614,7 +2419,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       return {
         self: { name, id: selfId, fingerprint: peerFingerprint(selfId), addresses: selfAddresses(config, name) },
         listener: { enabled: config.enabled, port: config.port, ...(config.enabled && listenerError ? { error: listenerError } : {}) },
-        peers: store.list().map(peerView),
+        peers: store.list().map((record) => peerView(record, syncStatusOf(record))),
       }
     },
     mintPairCode: () => {
@@ -1657,7 +2462,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       const record = store.upsert({ name: welcome.name, url, publicKey: welcome.publicKey, pairedAt: new Date().toISOString(), lastSeenAt: new Date().toISOString() })
       notifyPeersChanged()
       audit("peerPair", "ok", { detail: { peer: peerRef(record), role: "entered-code", address: url } })
-      return peerView(record)
+      return peerView(record, syncStatusOf(record))
     },
     unpair: async (id) => {
       const record = store.get(id)
@@ -1665,6 +2470,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       // Tell the other machine, best effort: either way this one forgets it.
       if (record.url) await call(record, "unpair", {}, { timeoutMs: 5_000 }).catch(() => {})
       store.remove(id)
+      syncRuntime.delete(id)
+      ensureSyncLoop()
       notifyPeersChanged()
       audit("peerUnpair", "ok", { detail: { peer: peerRef(record), by: "this machine" } })
     },
@@ -1672,8 +2479,31 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       const record = store.update(id, { url: normalizeUrl(url), lastError: undefined })
       if (!record) throw new Error("That machine is not paired with this one")
       notifyPeersChanged()
-      return peerView(record)
+      if (record.syncThreads && deps.startSync !== false) void syncWithPeer(id)
+      return peerView(record, syncStatusOf(record))
     },
+    setSync: (id, enabled) => {
+      const record = store.update(id, { syncThreads: enabled })
+      if (!record) throw new Error("That machine is not paired with this one")
+      if (!enabled) {
+        syncRuntime.delete(id)
+        resyncWanted.delete(id)
+      } else {
+        syncRuntime.set(id, { enabled: true, state: record.url ? "syncing" : "error", ...(record.url ? {} : { lastError: `No address is saved for ${record.name}` }) })
+      }
+      ensureSyncLoop()
+      notifyPeersChanged()
+      if (enabled && record.url && deps.startSync !== false) void syncWithPeer(id)
+      return peerView(record, syncStatusOf(record))
+    },
+    syncNow: async (id) => {
+      const record = store.get(id)
+      if (!record) throw new Error("That machine is not paired with this one")
+      if (!record.syncThreads) throw new Error(`Turn on Sync threads for ${record.name} first`)
+      return syncWithPeer(id)
+    },
+    notifyChange,
+    claimForRun,
     setListener: async (enabled, port) => {
       const config = { enabled, port: port ?? store.listener().port ?? DEFAULT_PEER_PORT }
       store.setListener(config)
@@ -1707,8 +2537,18 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     blocked,
     handle,
     close: async () => {
+      closed = true
+      if (syncInterval) {
+        clearInterval(syncInterval)
+        syncInterval = undefined
+      }
+      if (syncNudgeTimer) {
+        clearTimeout(syncNudgeTimer)
+        syncNudgeTimer = undefined
+      }
       if (livePaired === paired) livePaired = undefined
       await stopListener()
+      syncStore.close()
     },
   }
 }

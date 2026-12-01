@@ -151,6 +151,7 @@ export type AuditAction =
   | "threadMoveIn"
   | "threadHandoffOut"
   | "threadHandoffIn"
+  | "threadSync"
 
 export interface AuditRecord {
   /** UTC, ISO 8601. */

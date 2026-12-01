@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Check, Copy } from "lucide-react"
+import { Check, Copy, Loader2 } from "lucide-react"
 import type { PeerPairCode, PeersState, PeerView } from "@ntwine/shared"
 import { rpc } from "../api/rpc.ts"
 import { errorText, invalidatePeers, usePeersState } from "../api/peers.ts"
@@ -40,6 +40,17 @@ const ROW_BUTTON =
 const HINT = "text-[11px] leading-relaxed text-muted-70"
 const ERROR = "text-[11px] leading-relaxed text-danger"
 
+type MachinesProps = {
+  state: PeersState
+  pairing: "code" | "join" | null
+  setPairing: (next: "code" | "join" | null) => void
+}
+
+type PeerRowProps = {
+  peer: PeerView
+  selfName: string
+}
+
 export function OtherMachinesField() {
   const [pairing, setPairing] = useState<"code" | "join" | null>(null)
   // While a code is on screen, the other machine typing it is what changes this reading.
@@ -59,7 +70,7 @@ export function OtherMachinesField() {
   )
 }
 
-function Machines({ state, pairing, setPairing }: { state: PeersState; pairing: "code" | "join" | null; setPairing: (next: "code" | "join" | null) => void }) {
+function Machines({ state, pairing, setPairing }: MachinesProps) {
   const { self, peers } = state
   return (
     <div className="flex flex-col gap-2.5" data-other-machines>
@@ -70,7 +81,7 @@ function Machines({ state, pairing, setPairing }: { state: PeersState; pairing: 
       {peers.length > 0 ? (
         <ul className="m-0 flex list-none flex-col gap-2 p-0" data-peer-list>
           {peers.map((peer) => (
-            <PeerRow key={peer.id} peer={peer} />
+            <PeerRow key={peer.id} peer={peer} selfName={self.name} />
           ))}
         </ul>
       ) : null}
@@ -88,7 +99,7 @@ function Machines({ state, pairing, setPairing }: { state: PeersState; pairing: 
   )
 }
 
-function PeerRow({ peer }: { peer: PeerView }) {
+function PeerRow({ peer, selfName }: PeerRowProps) {
   const queryClient = useQueryClient()
   const now = useNowMs()
   const [address, setAddress] = useState(peer.url)
@@ -110,6 +121,30 @@ function PeerRow({ peer }: { peer: PeerView }) {
       showToast(`Couldn't save the address for ${peer.name}`, { detail: errorText(error).slice(0, 160) })
     },
   })
+  const setSync = useMutation({
+    mutationFn: (enabled: boolean) => rpc.peerSetSync({ id: peer.id, enabled }),
+    onSuccess: (_result, enabled) => {
+      showToast(enabled ? `Thread sync enabled for ${peer.name}` : `Thread sync turned off for ${peer.name}`)
+      void invalidatePeers(queryClient)
+    },
+    onError: (error) => showToast(`Couldn't update sync for ${peer.name}`, { detail: errorText(error).slice(0, 160) }),
+  })
+  const syncNow = useMutation({
+    mutationFn: () => rpc.peerSyncNow({ id: peer.id }),
+    onSuccess: (status) => {
+      if (status.state === "waiting-for-peer") {
+        showToast(`Waiting for ${peer.name}`, { detail: `Turn on Sync threads for ${selfName} on ${peer.name}.` })
+      } else if (status.state === "error" && status.lastError) {
+        showToast(`Sync with ${peer.name} failed`, { detail: status.lastError.slice(0, 160) })
+      } else {
+        const count = status.syncedThreads ?? 0
+        showToast(`Synced with ${peer.name}`, { detail: `${count} ${count === 1 ? "thread" : "threads"}` })
+      }
+      void invalidatePeers(queryClient)
+    },
+    onError: (error) => showToast(`Sync with ${peer.name} failed`, { detail: errorText(error).slice(0, 160) }),
+    onSettled: () => void invalidatePeers(queryClient),
+  })
   const unpair = useMutation({
     mutationFn: () => rpc.peerUnpair({ id: peer.id }),
     onSuccess: () => {
@@ -129,6 +164,10 @@ function PeerRow({ peer }: { peer: PeerView }) {
   }
   const seen = relativeAge(peer.lastSeenAt, now)
   const paired = relativeAge(peer.pairedAt, now)
+  const sync = peer.sync
+  const syncEnabled = sync?.enabled === true
+  const syncBusy = syncNow.isPending || sync?.state === "syncing"
+  const syncedAge = relativeAge(sync?.lastSyncAt, now)
 
   return (
     <li className="flex flex-col gap-1.5 rounded-md border border-border px-3 py-2" data-peer={peer.id}>
@@ -176,6 +215,50 @@ function PeerRow({ peer }: { peer: PeerView }) {
         {seen ? `Last seen ${seen}` : paired ? `Paired ${paired}` : null}
       </span>
       {peer.lastError ? <p className={`m-0 ${ERROR}`} data-peer-error>{peer.lastError}</p> : null}
+      <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2" data-peer-sync>
+        <div className="flex items-center gap-2.5">
+          <span className="text-[12px] text-fg">Sync threads</span>
+          <OnOffToggle
+            value={syncEnabled}
+            onChange={(on) => setSync.mutate(on)}
+          />
+          {syncEnabled ? (
+            <button
+              type="button"
+              className={`${ROW_BUTTON} ml-auto`}
+              disabled={syncBusy || setSync.isPending || !peer.url}
+              title={peer.url ? undefined : "Add its address to sync"}
+              onClick={() => syncNow.mutate()}
+              data-peer-sync-now
+            >
+              {syncBusy ? "Syncing…" : "Sync now"}
+            </button>
+          ) : null}
+        </div>
+        {syncEnabled ? (
+          syncBusy ? (
+            <p className={`m-0 flex items-center gap-1.5 ${HINT}`} data-peer-sync-status>
+              <Loader2 size={11} className="shrink-0 animate-spin" aria-hidden />
+              <span>Syncing threads with {peer.name}…</span>
+            </p>
+          ) : sync?.state === "waiting-for-peer" ? (
+            <p className={`m-0 ${HINT}`} data-peer-sync-status>
+              Turn on Sync threads for <span className="text-fg">{selfName}</span> on {peer.name} to start syncing.
+            </p>
+          ) : sync?.state === "error" && sync.lastError ? (
+            <p className={`m-0 ${ERROR}`} data-peer-sync-error>
+              {sync.lastError}
+            </p>
+          ) : (
+            <p className={`m-0 ${HINT}`} data-peer-sync-status>
+              {syncedAge ? `Synced ${syncedAge}` : "Ready to sync"}
+              {sync?.syncedThreads !== undefined
+                ? ` · ${sync.syncedThreads} ${sync.syncedThreads === 1 ? "thread" : "threads"}`
+                : null}
+            </p>
+          )
+        ) : null}
+      </div>
       {confirming ? (
         <div className="flex flex-col gap-2 border-t border-border pt-2" data-peer-unpair-confirm>
           <p className={`m-0 ${HINT}`}>

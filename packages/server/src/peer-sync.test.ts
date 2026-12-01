@@ -1,0 +1,594 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { after, describe, it } from "node:test"
+import { threadIdentityName } from "@ntwine/shared"
+import type { RequestOrigin } from "./audit.ts"
+import type { AppContext } from "./context.ts"
+import { HOME_WORKSPACE_ID } from "./home-workspace.ts"
+import { openNtwineDatabase } from "./ntwine-db.ts"
+import { createPeerService, type PeerService } from "./peer-service.ts"
+import { cwdSlug } from "./project.ts"
+import Database from "./sqlite.ts"
+import { createStorage } from "./storage.ts"
+import { createTailStateCache, encodeTailState, fenceMatches, measureFence, type TailStateCache } from "./tail-cache.ts"
+import { stripMovedNote } from "./thread-move.ts"
+
+// END-TO-END PEER THREAD SYNC TESTS:
+// Two isolated machines (`mac` and `desktop`), each with its own HOME, its own clone of one shared git
+// repo, its own Home workspace, its own Antigravity home, its own SQLite `ui.db` and `peer-sync.db`,
+// talking through the real encrypted X25519/AES-256-GCM peer channel.
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ntwine-peer-sync-")))
+after(() => rmSync(root, { recursive: true, force: true }))
+
+const origin: RequestOrigin = { via: "direct", remote: "127.0.0.1", session: null, device: "test" }
+
+type TestMachine = {
+  name: string
+  url: string
+  home: string
+  agyHome: string
+  repoDir: string
+  repoId: string
+  repoStateDir: string
+  homeStateDir: string
+  repoCtx: AppContext
+  repoTailCache: TailStateCache
+  homeCtx: AppContext
+  service: PeerService
+  activeSlugs: Set<string>
+  retiredDaemons: string[]
+  close: () => Promise<void>
+}
+
+function makeFakeAgyDb(dbPath: string, workspaceUri: string): void {
+  mkdirSync(join(dbPath, ".."), { recursive: true })
+  const db = new Database(dbPath)
+  db.pragma("journal_mode = WAL")
+  db.exec(`
+    CREATE TABLE trajectory_metadata_blob (id INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE steps (id INTEGER PRIMARY KEY, data BLOB);
+  `)
+  // Valid protobuf message: field 1 (wire type 2 = length-delimited) containing workspaceUri.
+  const uriBytes = Buffer.from(workspaceUri, "utf8")
+  const proto = Buffer.concat([Buffer.from([0x0a, uriBytes.length]), uriBytes])
+  db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (1, ?)").run(proto)
+  db.prepare("INSERT INTO steps (id, data) VALUES (1, ?)").run(Buffer.from("signed-step-untouched"))
+  db.close()
+}
+
+function readFakeAgyWorkspaceUri(dbPath: string): string {
+  const db = new Database(dbPath)
+  try {
+    const row = db.prepare<[], { data: Buffer }>("SELECT data FROM trajectory_metadata_blob WHERE id = 1").get()!
+    const buf = Buffer.from(row.data)
+    const len = buf[1]!
+    return buf.subarray(2, 2 + len).toString("utf8")
+  } finally {
+    db.close()
+  }
+}
+
+function makeStubContext(input: {
+  id: string
+  name: string
+  dir: string
+  workDir: string
+  stateDir: string
+  db: Database
+  activeSlugs: Set<string>
+  retiredDaemons: string[]
+}): AppContext {
+  const storage = createStorage(input.db, input.id)
+  const tailCache = createTailStateCache(storage.scope)
+  const ctx = {
+    project: {
+      id: input.id,
+      name: input.name,
+      label: input.name,
+      dir: input.dir,
+      workDir: input.workDir,
+      stateDir: input.stateDir,
+      cwdSlug: cwdSlug(input.workDir),
+    },
+    storage,
+    tailCache,
+    tailer: {
+      get: (slug: string) => ({
+        turn: input.activeSlugs.has(slug) ? "in-flight" : "idle",
+        lastAssistantAt: "2026-11-30T10:00:00.000Z",
+        subAgents: [],
+        bgShells: [],
+      }),
+      nudge: () => {},
+    },
+    board: {
+      refresh: () => {},
+      rebuild: async () => {},
+    },
+    transcriptChange: {
+      emit: () => {},
+    },
+    claudeBroker: {
+      retireDaemon: ({ sessionId }: { threadSlug: string; sessionId: string }) => {
+        input.retiredDaemons.push(`claude:${sessionId}`)
+        return false
+      },
+      isDaemonAlive: () => false,
+    },
+    acpBridge: {
+      isAgentAlive: () => false,
+      releaseSession: (_slug: string, sessionId: string) => {
+        input.retiredDaemons.push(`acp:${sessionId}`)
+      },
+      turnLiveness: (slug: string) => ({ turnActive: input.activeSlugs.has(slug), queued: 0 }),
+    },
+  }
+  return ctx as never
+}
+
+function createSharedRemote(name: string): string {
+  const bare = join(root, `${name}.git`)
+  execFileSync("git", ["init", "--bare", bare], { stdio: "ignore" })
+  return bare
+}
+
+function createMachine(
+  name: string,
+  url: string,
+  remoteBare: string,
+  services: Map<string, PeerService>,
+  opts: { extraUnsharedRepo?: boolean } = {},
+): TestMachine {
+  const home = join(root, name)
+  const agyHome = join(home, ".gemini", "antigravity-cli")
+  const codexHome = join(home, ".codex")
+  const repoDir = join(home, "ntwine-proj")
+  const repoId = `${name}-proj-id`
+  const repoStateDir = join(home, "state", "projects", repoId)
+  const homeStateDir = join(home, "state", "projects", HOME_WORKSPACE_ID)
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(repoStateDir, { recursive: true })
+  mkdirSync(homeStateDir, { recursive: true })
+  mkdirSync(agyHome, { recursive: true })
+  mkdirSync(codexHome, { recursive: true })
+
+  execFileSync("git", ["init", repoDir], { stdio: "ignore" })
+  execFileSync("git", ["remote", "add", "origin", remoteBare], { cwd: repoDir, stdio: "ignore" })
+
+  const unsharedDir = join(home, "private-only")
+  const unsharedId = `${name}-private-id`
+  if (opts.extraUnsharedRepo) {
+    mkdirSync(unsharedDir, { recursive: true })
+    execFileSync("git", ["init", unsharedDir], { stdio: "ignore" })
+    execFileSync("git", ["remote", "add", "origin", `https://github.com/example/${name}-only.git`], { cwd: unsharedDir, stdio: "ignore" })
+  }
+
+  const ntwineDb = openNtwineDatabase({ path: join(home, "state", "ui.db") })
+  const activeSlugs = new Set<string>()
+  const retiredDaemons: string[] = []
+  const repoCtx = makeStubContext({
+    id: repoId,
+    name: "ntwine-proj",
+    dir: repoDir,
+    workDir: repoDir,
+    stateDir: repoStateDir,
+    db: ntwineDb.db,
+    activeSlugs,
+    retiredDaemons,
+  })
+  const repoTailCache = createTailStateCache(repoCtx.storage.scope)
+  const homeCtx = makeStubContext({
+    id: HOME_WORKSPACE_ID,
+    name: "Home",
+    dir: homeStateDir,
+    workDir: home,
+    stateDir: homeStateDir,
+    db: ntwineDb.db,
+    activeSlugs,
+    retiredDaemons,
+  })
+
+  const loopFetch: typeof fetch = async (input, init) => {
+    const targetUrl = String(input)
+    const target = services.get(new URL(targetUrl).origin)
+    if (!target) throw new TypeError("fetch failed")
+    const body = Buffer.from(init?.body as Uint8Array)
+    return target.handle(new Request(targetUrl, { method: init?.method, headers: init?.headers, body: new Uint8Array(body) }), origin)
+  }
+
+  const workspaces = [
+    { id: repoId, path: repoDir, name: "ntwine-proj" },
+    { id: HOME_WORKSPACE_ID, path: home, name: "Home" },
+    ...(opts.extraUnsharedRepo ? [{ id: unsharedId, path: unsharedDir, name: "private-only" }] : []),
+  ]
+  const ctxById = new Map<string, AppContext>([
+    [repoId, repoCtx],
+    [HOME_WORKSPACE_ID, homeCtx],
+  ])
+
+  const svc = createPeerService({
+    home,
+    name,
+    fetch: loopFetch,
+    startListener: false,
+    startSync: false,
+    storePath: join(home, "state", "peers.json"),
+    agyHome,
+    codexHome,
+    workspaces: () => workspaces,
+    openProject: async (id) => ctxById.get(id),
+  })
+  services.set(url, svc)
+
+  return {
+    name,
+    url,
+    home,
+    agyHome,
+    repoDir,
+    repoId,
+    repoStateDir,
+    homeStateDir,
+    repoCtx,
+    repoTailCache,
+    homeCtx,
+    service: svc,
+    activeSlugs,
+    retiredDaemons,
+    close: async () => {
+      await svc.close()
+      ntwineDb.close()
+    },
+  }
+}
+
+describe("opt-in full peer thread sync", () => {
+  const services = new Map<string, PeerService>()
+  const remoteBare = createSharedRemote("shared-repo")
+  const mac = createMachine("mac", "http://mac.sync.test", remoteBare, services, { extraUnsharedRepo: true })
+  const desktop = createMachine("desktop", "http://desktop.sync.test", remoteBare, services)
+  after(async () => {
+    await mac.close()
+    await desktop.close()
+  })
+
+  const macId = mac.service.state().self.id
+  const desktopId = desktop.service.state().self.id
+
+  it("requires mutual opt-in before syncing any threads", async () => {
+    const { code } = mac.service.mintPairCode()
+    await desktop.service.join(mac.url, code)
+    mac.service.setAddress(desktopId, desktop.url)
+
+    // Seed one Claude thread on Mac before opting in.
+    const sid = "11111111-1111-4111-8111-111111111111"
+    mac.repoCtx.storage.upsertSession({
+      slug: "claude-sync-1",
+      session_id: sid,
+      thread_name: threadIdentityName("claude-sync-1"),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 1,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-11-30T10:05:00.000Z",
+      title_auto: 0,
+      title: "Build full peer sync",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend("claude-sync-1", "claude")
+    mac.repoCtx.storage.setClaudeRuntime("claude-sync-1", "broker")
+    const macBucket = join(mac.home, ".claude", "projects", cwdSlug(mac.repoDir))
+    mkdirSync(join(macBucket, sid, "tool-results"), { recursive: true })
+    const attachDir = join(mac.repoStateDir, "attachments")
+    mkdirSync(attachDir, { recursive: true })
+    writeFileSync(join(attachDir, "shot.png"), Buffer.from("fake-png-bytes"))
+    const scratchDir = join(mac.repoDir, ".ntwine", "threads", sid)
+    mkdirSync(scratchDir, { recursive: true })
+    writeFileSync(join(scratchDir, "notes.md"), "Sync design notes\n")
+    writeFileSync(join(macBucket, sid, "tool-results", "out-1.txt"), "big tool output\n")
+
+    const transcriptPath = join(macBucket, `${sid}.jsonl`)
+    const padding = "x".repeat(4000)
+    const lines = [
+      JSON.stringify({ type: "user", cwd: mac.repoDir, message: { content: `Look at ${join(attachDir, "shot.png")} and ${join(macBucket, sid, "tool-results", "out-1.txt")}` } }),
+      JSON.stringify({ type: "assistant", cwd: mac.repoDir, message: { content: [{ type: "thinking", thinking: `Keep ${mac.home} untouched`, signature: "sig-1" }, { type: "text", text: `Done ${padding}` }] } }),
+    ].join("\n") + "\n"
+    writeFileSync(transcriptPath, lines)
+
+    // Seed warm tail_state cache at EOF on Mac.
+    const fence = measureFence(transcriptPath, statSync(transcriptPath).size)!
+    mac.repoTailCache.put([{
+      slug: "claude-sync-1",
+      sessionId: sid,
+      nativeSessionId: sid,
+      runtimeGeneration: 0,
+      path: transcriptPath,
+      ...fence,
+      state: encodeTailState({ offset: fence.offset, cwd: mac.repoDir, turn: "idle", lastAssistant: "Done" }),
+    }])
+
+    // Add a thread_link with a local file path to verify path relocation + canonical rowHash.
+    mac.repoCtx.storage.upsertThreadLink({
+      id: "lnk_design",
+      slug: "claude-sync-1",
+      label: "Design",
+      kind: "file",
+      target: join(mac.repoDir, "README.md"),
+      createdAtMs: Date.now(),
+    })
+
+    // Only Mac enables sync; Desktop has NOT opted in yet.
+    mac.service.setSync(desktopId, true)
+    const waiting = await mac.service.syncNow(desktopId)
+    assert.equal(waiting.state, "waiting-for-peer")
+    assert.equal(waiting.peerEnabled, false)
+    assert.equal(desktop.repoCtx.storage.getSession("claude-sync-1"), undefined)
+  })
+
+  it("syncs Claude, Antigravity, Home, and held threads bidirectionally with warm tail_state seeding and zero ping-pong", async () => {
+    // Seed an Antigravity thread on Desktop (WAL SQLite DB + brain + ACP JSONL).
+    const agySid = "22222222-2222-4222-8222-222222222222"
+    const agyConvId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    desktop.repoCtx.storage.upsertSession({
+      slug: "agy-sync-1",
+      session_id: agySid,
+      thread_name: threadIdentityName("agy-sync-1"),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-11-30T10:05:00.000Z",
+      title_auto: 0,
+      title: "Antigravity sync test",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.repoCtx.storage.setBackend("agy-sync-1", "acp")
+    desktop.repoCtx.storage.setAcpAgent("agy-sync-1", "antigravity")
+    desktop.repoCtx.storage.setAgentSession("agy-sync-1", agyConvId)
+    mkdirSync(join(desktop.repoStateDir, "acp"), { recursive: true })
+    writeFileSync(
+      join(desktop.repoStateDir, "acp", `${agySid}.jsonl`),
+      `${JSON.stringify({ type: "user", cwd: desktop.repoDir, text: "hello from desktop" })}\n`,
+    )
+    makeFakeAgyDb(join(desktop.agyHome, "conversations", `${agyConvId}.db`), `file://${desktop.repoDir}`)
+    mkdirSync(join(desktop.agyHome, "annotations"), { recursive: true })
+    writeFileSync(join(desktop.agyHome, "annotations", `${agyConvId}.pbtxt`), "note: ok\n")
+    mkdirSync(join(desktop.agyHome, "brain", agyConvId), { recursive: true })
+    writeFileSync(join(desktop.agyHome, "brain", agyConvId, "plan.md"), "# Plan\n")
+
+    // Seed a Home workspace held/to-do thread on Mac.
+    const homeSid = "33333333-3333-4333-8333-333333333333"
+    mac.homeCtx.storage.upsertSession({
+      slug: "home-todo-1",
+      session_id: homeSid,
+      thread_name: threadIdentityName("home-todo-1"),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: null,
+      title_auto: 0,
+      title: "Home to-do item",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+      lazy_prompt: "Check desk speakers",
+      held_by: "lazy",
+    })
+    mac.homeCtx.storage.setBackend("home-todo-1", "claude")
+    mac.homeCtx.storage.setClaudeRuntime("home-todo-1", "broker")
+
+    // Desktop opts in now too!
+    desktop.service.setSync(macId, true)
+    const first = await mac.service.syncNow(desktopId)
+    assert.equal(first.state, "synced", `unexpected error: ${first.lastError}`)
+    assert.equal(first.peerEnabled, true)
+    assert.ok((first.transferredBytes ?? 0) > 0)
+
+    // 1. Mac's Claude thread arrived on Desktop with relocated paths, attachments, scratch, and warm tail_state!
+    const deskClaude = desktop.repoCtx.storage.getSession("claude-sync-1")
+    assert.ok(deskClaude)
+    assert.equal(deskClaude.title, "Build full peer sync")
+    const deskBucket = join(desktop.home, ".claude", "projects", cwdSlug(desktop.repoDir))
+    const deskTranscript = join(deskBucket, "11111111-1111-4111-8111-111111111111.jsonl")
+    const deskText = readFileSync(deskTranscript, "utf8")
+    assert.ok(deskText.includes(`"cwd":"${desktop.repoDir}"`))
+    assert.ok(deskText.includes(join(desktop.repoStateDir, "attachments", "shot.png")))
+    assert.ok(deskText.includes(join(deskBucket, "11111111-1111-4111-8111-111111111111", "tool-results", "out-1.txt")))
+    // Thinking block must stay byte-identical (signature preservation).
+    assert.ok(deskText.includes(`Keep ${mac.home} untouched`))
+    assert.equal(readFileSync(join(desktop.repoDir, ".ntwine", "threads", "11111111-1111-4111-8111-111111111111", "notes.md"), "utf8"), "Sync design notes\n")
+    assert.equal(readFileSync(join(desktop.repoStateDir, "attachments", "shot.png"), "utf8"), "fake-png-bytes")
+    const deskLinks = desktop.repoCtx.storage.listThreadLinks("claude-sync-1")
+    assert.equal(deskLinks[0]?.target, join(desktop.repoDir, "README.md"))
+
+    // Verify warm tail_state cache was seeded and validates against Desktop's relocated file fence!
+    const seededTail = desktop.repoTailCache.load().get("claude-sync-1")
+    assert.ok(seededTail, "tail_state should be seeded on destination")
+    assert.equal(seededTail.path, deskTranscript)
+    const liveFence = measureFence(deskTranscript, seededTail.offset)!
+    assert.ok(fenceMatches(seededTail, liveFence), "seeded tail_state fence must match destination file")
+    assert.ok(seededTail.state.includes(desktop.repoDir))
+
+    // 2. Desktop's Antigravity thread arrived on Mac with relocated protobuf workspace URI & brain!
+    const macAgy = mac.repoCtx.storage.getSession("agy-sync-1")
+    assert.ok(macAgy)
+    assert.equal(macAgy.agent_session_id, agyConvId)
+    const macAgyDb = join(mac.agyHome, "conversations", `${agyConvId}.db`)
+    assert.equal(readFakeAgyWorkspaceUri(macAgyDb), `file://${mac.repoDir}`)
+    assert.equal(readFileSync(join(mac.agyHome, "brain", agyConvId, "plan.md"), "utf8"), "# Plan\n")
+
+    // 3. Mac's Home held/to-do thread arrived on Desktop!
+    const deskHomeTodo = desktop.homeCtx.storage.getSession("home-todo-1")
+    assert.ok(deskHomeTodo)
+    assert.equal(deskHomeTodo.lazy_prompt, "Check desk speakers")
+    assert.equal(deskHomeTodo.held_by, "lazy")
+
+    // 4. Zero ping-pong: immediate second sync transfers ZERO bytes!
+    const second = await mac.service.syncNow(desktopId)
+    assert.equal(second.state, "synced")
+    assert.equal(second.transferredBytes, 0)
+  })
+
+  it("transfers only appended JSONL bytes when a transcript grows, and 0 file bytes for metadata-only edits", async () => {
+    const sid = "11111111-1111-4111-8111-111111111111"
+    const macTranscript = join(mac.home, ".claude", "projects", cwdSlug(mac.repoDir), `${sid}.jsonl`)
+    const deskTranscript = join(desktop.home, ".claude", "projects", cwdSlug(desktop.repoDir), `${sid}.jsonl`)
+    const inoBefore = statSync(deskTranscript).ino
+
+    // Append one new turn line on Mac (a small delta vs the existing 4 KB transcript + attachments).
+    const appendedLine = `${JSON.stringify({ type: "assistant", cwd: mac.repoDir, message: { content: [{ type: "text", text: "incremental-append-check" }] } })}\n`
+    writeFileSync(macTranscript, readFileSync(macTranscript, "utf8") + appendedLine)
+
+    const deltaSync = await mac.service.syncNow(desktopId)
+    assert.equal(deltaSync.state, "synced")
+    // Delta bundle (gzipped manifest + ~120B line) is tiny compared to the 4KB+ full transcript!
+    assert.ok((deltaSync.transferredBytes ?? 0) > 0 && (deltaSync.transferredBytes ?? 999999) < 2500, `expected small delta, got ${deltaSync.transferredBytes}`)
+    assert.equal(statSync(deskTranscript).ino, inoBefore, "append should preserve destination inode for incremental tailer reads")
+    assert.ok(readFileSync(deskTranscript, "utf8").includes("incremental-append-check"))
+    assert.ok(readFileSync(deskTranscript, "utf8").includes(`"cwd":"${desktop.repoDir}"`))
+
+    // Converges immediately to 0 bytes again.
+    const quiet = await mac.service.syncNow(desktopId)
+    assert.equal(quiet.transferredBytes, 0)
+
+    // Metadata-only update on Desktop (pin + mark read): syncs back to Mac with 0 file bytes!
+    const futurePin = new Date(Date.now() + 60_000).toISOString()
+    desktop.repoCtx.storage.setPinnedAt("claude-sync-1", futurePin)
+    desktop.repoCtx.storage.setInteractedAt("claude-sync-1", futurePin)
+    const metaSync = await mac.service.syncNow(desktopId)
+    assert.equal(metaSync.state, "synced")
+    assert.ok((metaSync.transferredBytes ?? 0) > 0 && (metaSync.transferredBytes ?? 999999) < 1500)
+    assert.equal(mac.repoCtx.storage.getSession("claude-sync-1")?.pinned_at, futurePin)
+
+    // Converges to 0 bytes again.
+    assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
+  })
+
+  it("refuses claimForRun while the thread is active on the peer, and claims with a path note once resting", async () => {
+    const macRow = mac.repoCtx.storage.getSession("agy-sync-1")!
+    // Mark agy-sync-1 actively running on Desktop (its owner).
+    desktop.activeSlugs.add("agy-sync-1")
+    await assert.rejects(
+      mac.service.claimForRun(mac.repoCtx, macRow),
+      /currently running on desktop/,
+    )
+
+    // Once Desktop rests, Mac claims ownership cleanly and gets a one-time stripped path note.
+    desktop.activeSlugs.delete("agy-sync-1")
+    const claim = await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.ok(claim.note, "switching machines should produce a one-time path-mapping note")
+    assert.ok(claim.note.includes(desktop.repoDir) && claim.note.includes(mac.repoDir))
+    assert.equal(stripMovedNote(`${claim.note}\n\nContinue`), "Continue")
+
+    // Second claim on Mac is a zero-note local no-op.
+    const secondClaim = await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.equal(secondClaim.note, undefined)
+  })
+
+  it("propagates deletions via tombstones while protecting locally active threads", async () => {
+    // Delete home-todo-1 on Mac and sync → Desktop forgets it too.
+    mac.homeCtx.storage.forgetSession("home-todo-1")
+    const afterDelete = await mac.service.syncNow(desktopId)
+    assert.equal(afterDelete.state, "synced")
+    assert.equal(desktop.homeCtx.storage.getSession("home-todo-1"), undefined)
+    assert.ok(desktop.homeCtx.storage.forgottenIds().has("33333333-3333-4333-8333-333333333333"))
+
+    // An active thread on Desktop is protected from remote tombstones.
+    desktop.activeSlugs.add("claude-sync-1")
+    mac.repoCtx.storage.forgetSession("claude-sync-1")
+    await mac.service.syncNow(desktopId)
+    assert.ok(desktop.repoCtx.storage.getSession("claude-sync-1"), "active thread on desktop must not be deleted by tombstone")
+    desktop.activeSlugs.delete("claude-sync-1")
+  })
+
+  it("syncs Codex rollouts with relocated cwd and detached app-server binding, and self-heals append mismatch", async () => {
+    const codexSid = "44444444-4444-4444-8444-444444444444"
+    const codexNative = "55555555-5555-4555-8555-555555555555"
+    mac.repoCtx.storage.upsertSession({
+      slug: "codex-sync-1",
+      session_id: codexSid,
+      thread_name: threadIdentityName("codex-sync-1"),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-11-30T10:05:00.000Z",
+      title_auto: 0,
+      title: "Codex sync test",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend("codex-sync-1", "codex")
+    mac.repoCtx.storage.setCodexRuntime("codex-sync-1", "app-server")
+    mac.repoCtx.storage.setAgentSession("codex-sync-1", codexNative)
+
+    const rolloutRel = `2026/11/30/rollout-2026-11-30T10-00-00-${codexNative}.jsonl`
+    const macRollout = join(mac.home, ".codex", "sessions", rolloutRel)
+    mkdirSync(join(macRollout, ".."), { recursive: true })
+    writeFileSync(
+      macRollout,
+      `${JSON.stringify({ type: "session_meta", payload: { id: codexNative, cwd: mac.repoDir } })}\n`,
+    )
+
+    const synced = await mac.service.syncNow(desktopId)
+    assert.equal(synced.state, "synced")
+    const deskCodex = desktop.repoCtx.storage.getSession("codex-sync-1")
+    assert.ok(deskCodex)
+    const deskRollout = join(desktop.home, ".codex", "sessions", rolloutRel)
+    assert.ok(existsSync(deskRollout))
+    assert.ok(readFileSync(deskRollout, "utf8").includes(`"cwd":"${desktop.repoDir}"`))
+
+    // Verify detached app-server binding exists on Desktop at Desktop's checkout.
+    const binding = desktop.repoCtx.storage.db
+      .prepare<[string, string], { cwd: string; state: string }>(
+        "SELECT cwd, state FROM codex_app_server_session WHERE project_id = ? AND thread_slug = ?",
+      )
+      .get(desktop.repoId, "codex-sync-1")
+    assert.deepEqual(binding, { cwd: desktop.repoDir, state: "detached" })
+
+    // Self-healing append fallback: delete Desktop's rollout out-of-band, append on Mac, sync heals cleanly!
+    rmSync(deskRollout, { force: true })
+    writeFileSync(
+      macRollout,
+      readFileSync(macRollout, "utf8") +
+        `${JSON.stringify({ type: "turn_context", payload: { cwd: mac.repoDir } })}\n`,
+    )
+    const healed = await mac.service.syncNow(desktopId)
+    assert.equal(healed.state, "synced")
+    assert.ok(existsSync(deskRollout))
+    const healedText = readFileSync(deskRollout, "utf8")
+    assert.ok(healedText.includes("session_meta") && healedText.includes("turn_context"))
+  })
+
+  it("allows offline claimForRun when the previous owner machine is unreachable", async () => {
+    const deskRow = desktop.repoCtx.storage.getSession("codex-sync-1")!
+    // Take Mac offline in loopFetch map.
+    services.delete(mac.url)
+    try {
+      const claim = await desktop.service.claimForRun(desktop.repoCtx, deskRow)
+      assert.ok(claim.note, "offline claim should still carry the one-time path-mapping note")
+      assert.ok(claim.note.includes(mac.repoDir) && claim.note.includes(desktop.repoDir))
+    } finally {
+      services.set(mac.url, mac.service)
+    }
+  })
+})

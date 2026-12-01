@@ -16,6 +16,22 @@ export type PeerId = z.infer<typeof PeerId>
 /** Where a paired machine is reached: an http(s) origin, no path. */
 export const PeerAddress = z.string().trim().min(1).max(300)
 
+export const PeerSyncState = z.enum(["off", "waiting-for-peer", "syncing", "synced", "error"])
+export type PeerSyncState = z.infer<typeof PeerSyncState>
+
+/** Live status of opt-in full thread sync with one paired machine. */
+export const PeerSyncStatus = z.object({
+  enabled: z.boolean(),
+  /** Whether the other machine has also turned sync on for this one (checked on sync handshake). */
+  peerEnabled: z.boolean().optional(),
+  state: PeerSyncState,
+  lastSyncAt: z.string().optional(),
+  lastError: z.string().optional(),
+  syncedThreads: z.number().int().nonnegative().optional(),
+  transferredBytes: z.number().int().nonnegative().optional(),
+})
+export type PeerSyncStatus = z.infer<typeof PeerSyncStatus>
+
 /** A paired machine, as Settings lists it. */
 export const PeerView = z.object({
   id: PeerId,
@@ -28,6 +44,8 @@ export const PeerView = z.object({
   lastSeenAt: z.string().optional(),
   /** The last send's failure, cleared by the next success. */
   lastError: z.string().optional(),
+  /** Opt-in automatic full thread sync with this machine (mutual: both machines must enable it). */
+  sync: PeerSyncStatus.optional(),
 })
 export type PeerView = z.infer<typeof PeerView>
 
@@ -71,6 +89,12 @@ export type PeerIdInput = z.infer<typeof PeerIdInput>
 
 export const PeerSetAddressInput = z.object({ id: PeerId, url: PeerAddress }).strict()
 export type PeerSetAddressInput = z.infer<typeof PeerSetAddressInput>
+
+export const PeerSetSyncInput = z.object({ id: PeerId, enabled: z.boolean() }).strict()
+export type PeerSetSyncInput = z.infer<typeof PeerSetSyncInput>
+
+export const PeerSyncNowInput = z.object({ id: PeerId }).strict()
+export type PeerSyncNowInput = z.infer<typeof PeerSyncNowInput>
 
 export const PeerListenerInput = z.object({
   enabled: z.boolean(),

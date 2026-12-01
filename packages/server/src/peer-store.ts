@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import type { PeerView } from "@ntwine/shared"
+import type { PeerSyncStatus, PeerView } from "@ntwine/shared"
 import { ntwinePaths } from "./ntwine-paths.ts"
 import {
   exportPeerKey,
@@ -62,6 +62,8 @@ export interface PeerRecord {
   pairedAt: string
   lastSeenAt?: string
   lastError?: string
+  /** Opt-in automatic full thread sync with this peer (requires both sides to enable). */
+  syncThreads?: boolean
 }
 
 export interface PeerListenerConfig {
@@ -83,7 +85,7 @@ export interface PeerStore {
   byPublicKey(publicKey: Buffer): PeerRecord | undefined
   /** Add or replace (same machine paired again) the record for this key. */
   upsert(record: Omit<PeerRecord, "id">): PeerRecord
-  update(id: string, patch: Partial<Pick<PeerRecord, "name" | "url" | "lastSeenAt" | "lastError">>): PeerRecord | undefined
+  update(id: string, patch: Partial<Pick<PeerRecord, "name" | "url" | "lastSeenAt" | "lastError" | "syncThreads">>): PeerRecord | undefined
   remove(id: string): boolean
   listener(): PeerListenerConfig
   setListener(config: PeerListenerConfig): void
@@ -155,7 +157,7 @@ function isPeerRecord(value: unknown): value is PeerRecord {
     && typeof record.publicKey === "string" && typeof record.pairedAt === "string"
 }
 
-export function peerView(record: PeerRecord): PeerView {
+export function peerView(record: PeerRecord, sync?: PeerSyncStatus): PeerView {
   return {
     id: record.id,
     name: record.name,
@@ -164,7 +166,13 @@ export function peerView(record: PeerRecord): PeerView {
     pairedAt: record.pairedAt,
     ...(record.lastSeenAt ? { lastSeenAt: record.lastSeenAt } : {}),
     ...(record.lastError ? { lastError: record.lastError } : {}),
+    ...(sync ? { sync } : { sync: { enabled: record.syncThreads === true, state: record.syncThreads ? "synced" : "off" } }),
   }
+}
+
+/** Beside `peers.json` (and so in the state root in production), 0600 like it. */
+export function syncCachePath(peersFile: string): string {
+  return join(dirname(peersFile), "peer-sync.db")
 }
 
 // ---- request ids already answered: the replay cache, kept across a restart ----
