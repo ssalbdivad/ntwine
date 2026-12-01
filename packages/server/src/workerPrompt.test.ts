@@ -272,3 +272,15 @@ test("sub-agent dispatch: each backend's own mechanics, and no child is ever int
   assert.doesNotMatch(agyAcp, /ntwine cannot see sub-agents/)
   for (const kind of ["codex", "acp"] as const) assert.doesNotMatch(flat(kind), /run_in_background|ntwine:<effort>/, kind)
 })
+
+test("verbosity injects the configured preset across all backends while leaving the default build untouched", () => {
+  for (const kind of ALL) {
+    assert.doesNotMatch(buildWorkerPrompt(kind), /## Communication verbosity:/, `${kind} default omits verbosity`)
+    const minimal = buildWorkerPrompt(kind, { verbosity: "minimal" })
+    assert.match(minimal, /## Communication verbosity: Minimal/, kind)
+    assert.match(minimal, /\[!IMPORTANT\]` or `\[!WARNING\]/, kind)
+    assert.match(buildWorkerPrompt(kind, { verbosity: "terse" }), /## Communication verbosity: Terse/, kind)
+    assert.match(buildWorkerPrompt(kind, { verbosity: "concise" }), /## Communication verbosity: Concise/, kind)
+    assert.match(buildWorkerPrompt(kind, { verbosity: "detailed" }), /## Communication verbosity: Detailed/, kind)
+  }
+})

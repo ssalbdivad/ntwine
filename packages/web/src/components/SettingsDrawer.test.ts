@@ -12,12 +12,13 @@ const tooltipSource = readFileSync(new URL("./Tooltip.tsx", import.meta.url), "u
 test("settings maps each contextual explanation to a help control", () => {
   // `subagentInstructions` is gone: the settings preamble was retired in favour of NTWINE.md, so there
   // is exactly one operator-authored surface for project conventions.
-  for (const key of ["permissionMode", "promptCacheTtl", "appearance", "density", "notifications"]) {
+  for (const key of ["permissionMode", "promptCacheTtl", "appearance", "density", "notifications", "verbosity"]) {
     assert.match(helpSource, new RegExp(`\\b${key}:`), `missing settings help mapping: ${key}`)
   }
   assert.match(source, /label="Density" help=\{SETTINGS_HELP\.density\}/)
   assert.match(source, /label="Desktop notifications" help=\{SETTINGS_HELP\.notifications\}/)
   assert.match(source, /label="Always show status lines" help=\{SETTINGS_HELP\.alwaysShowStatusLines\}/)
+  assert.match(source, /label="Agent verbosity" help=\{SETTINGS_HELP\.verbosity\}/)
   // The runtime fields read the same table from their own surface.
   assert.match(agentSource, /label="Permissions" help=\{SETTINGS_HELP\.permissionMode\}/)
   assert.match(agentSource, /label="Prompt cache tier" help=\{SETTINGS_HELP\.promptCacheTtl\}/)
@@ -66,7 +67,7 @@ test("the drawer is one untabbed list of interface preferences, with no project 
   // (The note above the component NAMES the retired tab in prose; what must be gone is the markup.)
   assert.doesNotMatch(source, /role="tab(?:list)?"|SettingsTabs|label: "(?:Project|ntwine) settings"/)
   const fields = [...source.matchAll(/<SettingsField label="([^"]+)"/g)].map((m) => m[1])
-  assert.deepEqual(fields, ["Appearance", "Density", "Desktop notifications", "Always show status lines", "Show recent threads", "Remove idle worktrees after", "Delete done threads", "Local file links"])
+  assert.deepEqual(fields, ["Appearance", "Density", "Desktop notifications", "Always show status lines", "Show recent threads", "Agent verbosity", "Remove idle worktrees after", "Delete done threads", "Local file links"])
   assert.doesNotMatch(source, /<textarea/)
   // Nothing Claude- or Codex-specific is left in the drawer.
   assert.doesNotMatch(source, /ClaudeSection|CodexSection|DividerLabel|permissionMode|promptCacheTtl|autoCompactWindow|codexContextWindow/)

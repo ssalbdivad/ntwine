@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join, relative, sep } from "node:path"
 import { ThreadSlug, threadIdentityName } from "@ntwine/shared"
@@ -145,6 +145,7 @@ export type SyncCatalogThread = {
   held: boolean
   active: boolean
   movedAway?: boolean
+  partialActive?: boolean
   ownerId: string
   ownerName: string
   ownerEpoch: number
@@ -191,6 +192,7 @@ export type SyncFileTransfer = {
   baseSize?: number
   baseSha256?: string
   payloadSize: number
+  mtimeMs?: number
 }
 
 export type SyncTailStatePayload = {
@@ -305,7 +307,7 @@ export type ApplyThreadSyncInput = {
 }
 
 export type ApplyThreadSyncResult =
-  | { ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean }
+  | { ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean; mergedAhead?: boolean }
   | { needFullFiles: true; reason: string }
   | { skipped: true; reason: string }
   | { refused: string }
@@ -634,11 +636,12 @@ function collectThreadFiles(input: CollectFilesInput): { files: CollectedFile[];
     addFile("scratch", rel, full)
   }
 
-  // Prompt attachments cited in this thread's transcript(s).
+  // Prompt attachments cited in this thread's transcript(s). Match `/attachments/<name>` regardless of
+  // which machine's stateDir prefix appeared in the transcript (e.g. unrelocated Antigravity brain logs).
   const attachmentsDir = join(project.stateDir, "attachments")
   if (existsSync(attachmentsDir)) {
     const cited = new Set<string>()
-    const prefix = `${attachmentsDir}/`
+    const marker = "/attachments/"
     for (const tPath of transcriptPathsForAttachments) {
       let text: string
       try {
@@ -646,8 +649,8 @@ function collectThreadFiles(input: CollectFilesInput): { files: CollectedFile[];
       } catch {
         continue
       }
-      for (let at = text.indexOf(prefix); at >= 0; at = text.indexOf(prefix, at + prefix.length)) {
-        const name = /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(text.slice(at + prefix.length))?.[0]
+      for (let at = text.indexOf(marker); at >= 0; at = text.indexOf(marker, at + marker.length)) {
+        const name = /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(text.slice(at + marker.length))?.[0]
         if (name && ATTACHMENT_NAME.test(name)) cited.add(name)
       }
     }
@@ -678,7 +681,7 @@ export function buildProjectCatalog(input: BuildProjectCatalogInput): SyncProjec
     const movedAway = movedStamp(row.moved_to) !== undefined
     const bucket = bucketOf(row.session_id)
     const rows = syncableRowsOf(db, project.id, row.slug)
-    const { files } = collectThreadFiles({
+    const collected = collectThreadFiles({
       project,
       bucket,
       row,
@@ -688,10 +691,13 @@ export function buildProjectCatalog(input: BuildProjectCatalogInput): SyncProjec
       ...(input.agyHome ? { agyHome: input.agyHome } : {}),
       ...(input.codexHome ? { codexHome: input.codexHome } : {}),
     })
+    const { files } = collected
     const syncRec = syncStore.getThreadSync(project.key, row.slug)
-    const ownerId = syncRec && syncRec.sessionId === row.session_id ? syncRec.ownerPeerId : selfId
-    const ownerName = syncRec && syncRec.sessionId === row.session_id ? syncRec.ownerPeerName : selfName
-    const ownerEpoch = syncRec && syncRec.sessionId === row.session_id ? syncRec.ownerEpoch : 1
+    const matchedSyncRec = syncRec && syncRec.sessionId === row.session_id ? syncRec : undefined
+    const ownerId = matchedSyncRec ? matchedSyncRec.ownerPeerId : selfId
+    const ownerName = matchedSyncRec ? matchedSyncRec.ownerPeerName : selfName
+    const ownerEpoch = matchedSyncRec ? matchedSyncRec.ownerEpoch : 1
+    const partialActive = collected.partialActive || matchedSyncRec?.partialActive === true
 
     const maxFileMtimeMs = files.reduce((acc, file) => Math.max(acc, file.digest.localMtimeMs), 0)
     const transcriptActivityMs = Math.max(parseIsoMs(row.spawned_at), parseIsoMs(row.rested_at), maxFileMtimeMs)
@@ -711,6 +717,7 @@ export function buildProjectCatalog(input: BuildProjectCatalogInput): SyncProjec
       held,
       active,
       ...(movedAway ? { movedAway: true } : {}),
+      ...(partialActive ? { partialActive: true } : {}),
       ownerId,
       ownerName,
       ownerEpoch,
@@ -820,9 +827,18 @@ export function planSyncDiff(input: PlanSyncDiffInput): SyncProjectDiff {
       continue
     }
 
-    // Files differ (new turns or edits): higher ownerEpoch wins, then newer transcriptActivityMs.
+    // Files differ (new turns or edits): higher ownerEpoch wins; at the same epoch, an agreed owner
+    // beats its replica (so a replica that received a partial active snapshot or a newer writeFileSync
+    // mtime never rolls back its owner), then complete beats partialActive, then newer transcriptActivityMs.
     if (l.ownerEpoch !== r.ownerEpoch) {
       if (l.ownerEpoch > r.ownerEpoch) push.push({ slug, metadataOnly: false })
+      else pull.push({ slug, metadataOnly: false })
+    } else if (l.ownerId === selfId && r.ownerId === selfId) {
+      push.push({ slug, metadataOnly: false })
+    } else if (l.ownerId === peerId && r.ownerId === peerId) {
+      pull.push({ slug, metadataOnly: false })
+    } else if (Boolean(l.partialActive) !== Boolean(r.partialActive)) {
+      if (!l.partialActive) push.push({ slug, metadataOnly: false })
       else pull.push({ slug, metadataOnly: false })
     } else if (l.transcriptActivityMs !== r.transcriptActivityMs) {
       if (l.transcriptActivityMs > r.transcriptActivityMs) push.push({ slug, metadataOnly: false })
@@ -954,6 +970,7 @@ export function packThreadSync(input: PackThreadSyncInput): PackedThreadSync {
         baseSize: peerHas.size,
         baseSha256: peerHas.sha256,
         payloadSize: delta.length,
+        mtimeMs: file.digest.localMtimeMs,
       })
       bundleFiles.push({ root: file.root, rel: file.rel, size: delta.length, mode: file.mode })
       contents.push(delta)
@@ -965,23 +982,40 @@ export function packThreadSync(input: PackThreadSyncInput): PackedThreadSync {
       throw new Error(`Thread @${slug} exceeds sync size limit`)
     }
     totalPayloadBytes += fullData.length
+    const fullSha = sha256Hex(fullData)
+    const unchangedRelocated = fullSha === file.digest.localSha256
     transfers.push({
       root: file.root,
       rel: file.rel,
       mode: file.mode,
-      originSize: fullData.length,
-      originSha256: sha256Hex(fullData),
+      originSize: unchangedRelocated ? file.digest.originSize : fullData.length,
+      originSha256: unchangedRelocated ? file.digest.originSha256 : fullSha,
       transfer: "full",
       payloadSize: fullData.length,
+      mtimeMs: file.digest.localMtimeMs,
     })
     bundleFiles.push({ root: file.root, rel: file.rel, size: fullData.length, mode: file.mode })
     contents.push(fullData)
   }
 
   const syncRec = syncStore.getThreadSync(project.key, slug)
-  const ownerId = syncRec && syncRec.sessionId === session.session_id ? syncRec.ownerPeerId : selfId
-  const ownerName = syncRec && syncRec.sessionId === session.session_id ? syncRec.ownerPeerName : selfName
-  const ownerEpoch = syncRec && syncRec.sessionId === session.session_id ? syncRec.ownerEpoch : 1
+  const matchedSyncRec = syncRec && syncRec.sessionId === session.session_id ? syncRec : undefined
+  if (!matchedSyncRec) {
+    syncStore.upsertThreadSync({
+      projectKey: project.key,
+      slug,
+      sessionId: session.session_id,
+      ownerPeerId: selfId,
+      ownerPeerName: selfName,
+      ownerEpoch: 1,
+      pathNotePending: false,
+      partialActive: false,
+    })
+  }
+  const ownerId = matchedSyncRec ? matchedSyncRec.ownerPeerId : selfId
+  const ownerName = matchedSyncRec ? matchedSyncRec.ownerPeerName : selfName
+  const ownerEpoch = matchedSyncRec ? matchedSyncRec.ownerEpoch : 1
+  const partialActive = collected.partialActive || matchedSyncRec?.partialActive === true
   const maxFileMtimeMs = collected.files.reduce((acc, f) => Math.max(acc, f.digest.localMtimeMs), 0)
   const transcriptActivityMs = Math.max(parseIsoMs(session.spawned_at), parseIsoMs(session.rested_at), maxFileMtimeMs)
   const metaUpdatedMs = computeMetaUpdatedMs(session, rows)
@@ -1036,7 +1070,7 @@ export function packThreadSync(input: PackThreadSyncInput): PackedThreadSync {
     files: bundleFiles,
     ...(tailState ? { tailState } : {}),
     ...(metadataOnly ? { metadataOnly: true } : {}),
-    ...(collected.partialActive ? { partialActive: true } : {}),
+    ...(partialActive ? { partialActive: true } : {}),
   }
 
   const blob = packBundle(manifest, contents)
@@ -1131,6 +1165,29 @@ function maxIso(a: unknown, b: unknown): string | null {
   return parseIsoMs(sa) >= parseIsoMs(sb) ? sa : sb
 }
 
+function normalizeIso(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null
+}
+
+function preserveFileMtime(dest: string, targetMs: number | undefined): void {
+  if (!targetMs || !Number.isFinite(targetMs) || targetMs <= 0) return
+  const sec = Math.min(targetMs, Date.now()) / 1000
+  try {
+    utimesSync(dest, sec, sec)
+  } catch {
+    // Non-fatal on filesystems that disallow utimes.
+  }
+}
+
+/** Primary backend state files are never deleted by incremental file pruning; only an explicit thread
+ *  tombstone deletes them. Prevents a partial or older peer snapshot from wiping a conversation DB. */
+function isProtectedSyncFile(root: BundleRoot, rel: string): boolean {
+  if (root === "attachments" || root === "acp" || root === "codex") return true
+  if (root === "claude" && rel.endsWith(".jsonl") && !rel.includes("/")) return true
+  if (root === "agy" && (rel.startsWith("conversations/") || rel.startsWith("annotations/"))) return true
+  return false
+}
+
 /** Apply an incoming incremental thread sync bundle onto this machine. */
 export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<ApplyThreadSyncResult> {
   const { scope, project, bucket, home, selfId, peer, syncStore, isLocalActive, manifest, files } = input
@@ -1148,6 +1205,18 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
   }
   if (existing && isLocalActive(existing)) {
     return { skipped: true, reason: `Thread @${slug} is currently active on this machine` }
+  }
+  const prevSync = syncStore.getThreadSync(project.key, slug)
+  const matchedPrevSync = prevSync && prevSync.sessionId === sessionId ? prevSync : undefined
+  if (!manifest.metadataOnly && existing) {
+    if (matchedPrevSync && manifest.thread.ownerEpoch < matchedPrevSync.ownerEpoch) {
+      return { skipped: true, reason: `Incoming thread @${slug} has stale ownerEpoch` }
+    }
+    const locallyOwned = matchedPrevSync ? matchedPrevSync.ownerPeerId === selfId : manifest.thread.ownerId === selfId
+    const sameEpoch = !matchedPrevSync || manifest.thread.ownerEpoch === matchedPrevSync.ownerEpoch
+    if (sameEpoch && locallyOwned && manifest.thread.ownerId === selfId && manifest.from.peerId !== selfId) {
+      return { skipped: true, reason: `Refusing replica file overwrite for locally owned thread @${slug}` }
+    }
   }
   // Never overwrite an unrelated thread that already owns one of these session ids.
   const checkIds = new Set([...transcriptIds, ...(agentSessionId ? [agentSessionId] : [])])
@@ -1296,6 +1365,7 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
       if (t.transfer === "append") {
         const relocated = relocateJsonl(data.toString("utf8"), rules)
         appendFileSync(dest, relocated, "utf8")
+        preserveFileMtime(dest, t.mtimeMs ?? manifest.thread.transcriptActivityMs)
         syncStore.recordImportedFile({
           projectKey: project.key,
           slug,
@@ -1341,6 +1411,7 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
         if (!existsSync(dest)) writeFileSync(dest, data, { mode: 0o600 })
       }
 
+      preserveFileMtime(dest, t.mtimeMs ?? manifest.thread.transcriptActivityMs)
       const isConvDb = t.root === "agy" && agentSessionId !== undefined && t.rel === `conversations/${agentSessionId}.db`
       syncStore.recordImportedFile({
         projectKey: project.key,
@@ -1361,11 +1432,16 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
     }
 
     // Prune files removed on origin (only when full manifest is present, never during partial active sync).
+    // Never delete primary backend state (conversation DBs, transcripts, annotations, attachments).
     if (!manifest.partialActive) {
       const keepKeys = new Set(manifest.allFiles.map((f) => `${f.root}:${f.rel}`))
       for (const cached of syncStore.listCachedFiles(project.key, slug)) {
         const key = `${cached.root}:${cached.rel}`
-        if (keepKeys.has(key) || cached.root === "attachments") continue
+        if (keepKeys.has(key)) continue
+        if (isProtectedSyncFile(cached.root, cached.rel)) {
+          keepKeys.add(key)
+          continue
+        }
         const dest = destPathFor(cached.root, cached.rel, rootPaths)
         if (dest && existsSync(dest)) {
           try {
@@ -1389,6 +1465,15 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
   const mergedLastReadAt = maxIso(existing?.last_read_at, incomingSession.last_read_at)
   const mergedRestedAt = maxIso(existing?.rested_at, incomingSession.rested_at)
   const mergedInteractedAt = maxIso(existing?.interacted_at, incomingSession.interacted_at)
+  const mergedUnread =
+    mergedSeenAt && (!mergedRestedAt || parseIsoMs(mergedSeenAt) >= parseIsoMs(mergedRestedAt))
+      ? 0
+      : incomingSession.unread
+  const mergedAhead =
+    mergedSeenAt !== normalizeIso(incomingSession.seen_at) ||
+    mergedLastReadAt !== normalizeIso(incomingSession.last_read_at) ||
+    mergedInteractedAt !== normalizeIso(incomingSession.interacted_at) ||
+    mergedUnread !== incomingSession.unread
 
   let tailCacheSeeded = false
   const writeRows = scope.db.transaction(() => {
@@ -1523,11 +1608,13 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
   writeRows.immediate()
 
   // Update ownership & path-note bookkeeping in peer-sync.db.
-  const prevSync = syncStore.getThreadSync(project.key, slug)
   const remoteRan = !manifest.metadataOnly && manifest.thread.ownerId !== selfId
   const pathNotePending = remoteRan
     ? true
-    : (prevSync && prevSync.sessionId === sessionId ? prevSync.pathNotePending : false)
+    : (matchedPrevSync ? matchedPrevSync.pathNotePending : false)
+  const nextPartialActive = manifest.metadataOnly
+    ? (matchedPrevSync ? matchedPrevSync.partialActive : false)
+    : manifest.partialActive === true
 
   syncStore.upsertThreadSync({
     projectKey: project.key,
@@ -1536,15 +1623,16 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
     ownerPeerId: manifest.thread.ownerId,
     ownerPeerName: manifest.thread.ownerName,
     ownerEpoch: manifest.thread.ownerEpoch,
-    syncedFromPeerId: remoteRan ? peer.id : (prevSync?.syncedFromPeerId ?? peer.id),
-    syncedFromPeerName: remoteRan ? manifest.from.peerName : (prevSync?.syncedFromPeerName ?? manifest.from.peerName),
-    syncedFromHome: remoteRan ? manifest.from.home : (prevSync?.syncedFromHome ?? manifest.from.home),
-    syncedFromWorkDir: remoteRan ? manifest.project.workDir : (prevSync?.syncedFromWorkDir ?? manifest.project.workDir),
+    syncedFromPeerId: remoteRan ? peer.id : (matchedPrevSync?.syncedFromPeerId ?? peer.id),
+    syncedFromPeerName: remoteRan ? manifest.from.peerName : (matchedPrevSync?.syncedFromPeerName ?? manifest.from.peerName),
+    syncedFromHome: remoteRan ? manifest.from.home : (matchedPrevSync?.syncedFromHome ?? manifest.from.home),
+    syncedFromWorkDir: remoteRan ? manifest.project.workDir : (matchedPrevSync?.syncedFromWorkDir ?? manifest.project.workDir),
     pathNotePending,
+    partialActive: nextPartialActive,
     lastSyncedAtMs: Date.now(),
   })
 
-  return { ok: true, slug, changedFiles, appendedFiles, tailCacheSeeded }
+  return { ok: true, slug, changedFiles, appendedFiles, tailCacheSeeded, ...(mergedAhead ? { mergedAhead: true } : {}) }
 }
 
 /** Propagate remote deletions (tombstones) onto resting local copies. */

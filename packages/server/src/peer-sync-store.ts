@@ -45,6 +45,7 @@ export type ThreadSyncRecord = {
   syncedFromHome: string | null
   syncedFromWorkDir: string | null
   pathNotePending: boolean
+  partialActive: boolean
   lastSyncedAtMs: number
 }
 
@@ -91,6 +92,7 @@ export type UpsertThreadSyncInput = {
   syncedFromHome?: string | null
   syncedFromWorkDir?: string | null
   pathNotePending?: boolean
+  partialActive?: boolean
   lastSyncedAtMs?: number
 }
 
@@ -132,6 +134,7 @@ type ThreadSyncRow = {
   synced_from_home: string | null
   synced_from_work_dir: string | null
   path_note_pending: number
+  partial_active: number
   last_synced_at_ms: number
 }
 
@@ -195,6 +198,7 @@ function toThreadSync(row: ThreadSyncRow): ThreadSyncRecord {
     syncedFromHome: row.synced_from_home,
     syncedFromWorkDir: row.synced_from_work_dir,
     pathNotePending: row.path_note_pending === 1,
+    partialActive: row.partial_active === 1,
     lastSyncedAtMs: row.last_synced_at_ms,
   }
 }
@@ -235,10 +239,17 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       synced_from_home      TEXT,
       synced_from_work_dir  TEXT,
       path_note_pending     INTEGER NOT NULL DEFAULT 0,
+      partial_active        INTEGER NOT NULL DEFAULT 0,
       last_synced_at_ms     INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (project_key, slug)
     );
   `)
+  const threadCols = new Set(
+    db.prepare<[], { name: string }>("PRAGMA table_info(thread_sync)").all().map((row) => row.name),
+  )
+  if (!threadCols.has("partial_active")) {
+    db.exec("ALTER TABLE thread_sync ADD COLUMN partial_active INTEGER NOT NULL DEFAULT 0")
+  }
 
   const selFile = db.prepare<[string, string, string, string], FileCacheRow>(
     "SELECT * FROM file_cache WHERE project_key = ? AND slug = ? AND root = ? AND rel = ?",
@@ -271,8 +282,8 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       project_key, slug, session_id,
       owner_peer_id, owner_peer_name, owner_epoch,
       synced_from_peer_id, synced_from_peer_name, synced_from_home, synced_from_work_dir,
-      path_note_pending, last_synced_at_ms
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      path_note_pending, partial_active, last_synced_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_key, slug) DO UPDATE SET
       session_id = excluded.session_id,
       owner_peer_id = excluded.owner_peer_id,
@@ -283,6 +294,7 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       synced_from_home = excluded.synced_from_home,
       synced_from_work_dir = excluded.synced_from_work_dir,
       path_note_pending = excluded.path_note_pending,
+      partial_active = excluded.partial_active,
       last_synced_at_ms = excluded.last_synced_at_ms
   `)
   const clearPathNote = db.prepare(
@@ -403,6 +415,7 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
         input.syncedFromHome ?? null,
         input.syncedFromWorkDir ?? null,
         input.pathNotePending ? 1 : 0,
+        input.partialActive ? 1 : 0,
         input.lastSyncedAtMs ?? Date.now(),
       )
     },

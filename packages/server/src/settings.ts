@@ -94,6 +94,8 @@ export const defaultSettings = (): Settings => ({
   // Every quota chip with a reading shows; the human hides one from its popover (QuotaBar.tsx). An empty
   // list rather than an absent key, for the same reason as deleteDoneThreadsUntouchedDays.
   hiddenQuotaChips: [],
+  // Operator's preferred response brevity for workers across all backends (workerPrompt.ts).
+  verbosity: "minimal",
 })
 
 // Settings persist as one JSON blob under settings['settings']. Read merges over defaults

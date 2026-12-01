@@ -1537,6 +1537,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       return true
     }
     if (row.backend === "acp") {
+      if (ctx.acpBridge?.isOpening?.(row.session_id)) return true
       const live = ctx.acpBridge?.turnLiveness(row.slug, row.session_id)
       if (live && (live.turnActive || live.queued > 0)) return true
     }
@@ -1552,6 +1553,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   }
 
   async function retireIdleDaemon(ctx: AppContext, row: SessionRow): Promise<void> {
+    if (isThreadActive(ctx, row)) return
     if (row.backend === "acp") {
       if (ctx.acpBridge?.isAgentAlive(row.slug, row.session_id)) {
         ctx.acpBridge.releaseSession(row.slug, row.session_id, "session-deleted")
@@ -1578,7 +1580,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     ws: LocalSyncWorkspace,
     peer: PeerRecord,
     blob: Buffer,
-  ): Promise<{ ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean } | { needFullFiles: true; reason: string } | { skipped: true; reason: string }> {
+  ): Promise<{ ok: true; slug: string; changedFiles: number; appendedFiles: number; tailCacheSeeded: boolean; mergedAhead?: boolean } | { needFullFiles: true; reason: string } | { skipped: true; reason: string }> {
     let unpacked
     try {
       unpacked = await unpackBundle(blob)
@@ -1637,11 +1639,20 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     }
     const initialHave = metadataOnly ? {} : haveFilesForThread(syncStore, ws.key, slug)
     const first = await fetchAndApply(initialHave, metadataOnly)
-    if ("needFullFiles" in first.applied) {
+    let bytes = first.bytes
+    let applied = first.applied
+    if ("needFullFiles" in applied) {
       const retry = await fetchAndApply({}, false)
-      return { bytes: first.bytes + retry.bytes, applied: "ok" in retry.applied }
+      bytes += retry.bytes
+      applied = retry.applied
     }
-    return { bytes: first.bytes, applied: "ok" in first.applied }
+    if ("ok" in applied && applied.mergedAhead) {
+      // Local monotonic read progress (seen_at/last_read_at/interacted_at/unread) was ahead of the peer's
+      // row; echo metadata back once so both sides converge to the same rowHash without looping.
+      const pushed = await pushSingleThread(record, ctx, ws, slug, true).catch(() => ({ bytes: 0, applied: false }))
+      bytes += pushed.bytes
+    }
+    return { bytes, applied: "ok" in applied }
   }
 
   async function pushSingleThread(
@@ -1966,8 +1977,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           { identities: ws.identities, home: ws.home, slug: row.slug, sessionId: row.session_id, filesKey: localDigest },
           { timeoutMs: 4_000, acts: true },
         ) as { ok?: boolean; needsPull?: boolean } | null
-        // Pull any last-second turns from the previous owner before launching locally.
-        if (claimed?.needsPull) {
+        // Pull any last-second turns (or the full conversation DB after a partial active sync) before launching locally.
+        if (claimed?.needsPull || rec.partialActive) {
           await pullSingleThread(ownerPeer, ctx, ws, row.slug, false).catch(() => {})
         }
       } catch (error) {
@@ -1995,6 +2006,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       syncedFromHome: rec.syncedFromHome,
       syncedFromWorkDir: rec.syncedFromWorkDir,
       pathNotePending: false,
+      partialActive: false,
     })
 
     const note = rec.pathNotePending && fromName && fromHome && fromWorkDir

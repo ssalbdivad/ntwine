@@ -13,6 +13,7 @@ import {
   threadIdentityName,
   Settings,
   PermissionMode,
+  type AgentVerbosity,
   type ProviderAuth,
 } from "@ntwine/shared"
 import { log as ntwineLog } from "./logging.ts"
@@ -237,12 +238,15 @@ export function writeScratchDir(projectDir: string, sessionId: string): string {
   return scratchDirRelPath(sessionId)
 }
 
+export type LoadWorkerPromptOptions = WorkerCapabilities & { verbosity?: AgentVerbosity }
+
 // The FIXED worker system prompt for `kind`, compiled in via workerPrompt.ts (single source of truth).
 // Not user-modifiable — project-specific conventions ride NTWINE.md (ntwineConfigBlock), appended
-// separately. `caps` drops the sections whose feature cannot fire for this worker (workerCapabilities
-// below); omitted, every gated section is left out, which is the contract the goldens pin.
-export function loadWorkerPrompt(kind: BackendKind = "claude", caps: WorkerCapabilities = {}): string {
-  return buildWorkerPrompt(kind, { monitorsDir: monitorScriptsDir(), otherMachines: pairedMachines(), ...caps })
+// separately. `opts` drops the sections whose feature cannot fire for this worker (workerCapabilities
+// below) and injects the operator's verbosity preference when supplied; omitted, every gated section is
+// left out, which is the contract the goldens pin.
+export function loadWorkerPrompt(kind: BackendKind = "claude", opts: LoadWorkerPromptOptions = {}): string {
+  return buildWorkerPrompt(kind, { monitorsDir: monitorScriptsDir(), otherMachines: pairedMachines(), ...opts })
 }
 
 // WHAT A WORKER IN `dir` CAN REACH RIGHT NOW — the one predicate behind both halves of the gate: the
@@ -382,13 +386,19 @@ export function composePrompt(sessionId: string, prompt: string, kind: BackendKi
 // forks the daemon with whatever its caller passed, and a fork without it is a worker with no contract
 // for as long as that daemon lives: every later follow-up reconnects to it and its own copy is
 // ignored. So every caller that can reach the bridge's `followUp` builds it here.
+export type ClaudeWorkerSystemPromptExtras = {
+  capabilities?: WorkerCapabilities
+  deadline?: string
+  verbosity?: AgentVerbosity
+}
+
 export function claudeWorkerSystemPrompt(
   sessionId: string,
   board: Pick<Project, "dir" | "workDir">,
-  extras: { capabilities?: WorkerCapabilities; deadline?: string } = {},
+  extras: ClaudeWorkerSystemPromptExtras = {},
 ): string {
   return [
-    loadWorkerPrompt("claude", extras.capabilities),
+    loadWorkerPrompt("claude", { ...extras.capabilities, verbosity: extras.verbosity }),
     scratchpadOrientation(sessionId, "claude", workerScratchPath(board, sessionId)),
     ntwineConfigBlock(board.dir),
     extras.deadline,
@@ -1183,7 +1193,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
             model,
             effort,
             sandbox: codexSandbox(permissionMode) as "read-only" | "workspace-write" | "danger-full-access",
-            baseInstructions: [loadWorkerPrompt("codex", workerCapabilities(deps.editors, workDir)), extraSystemPrompt].filter(Boolean).join("\n\n"),
+            baseInstructions: [loadWorkerPrompt("codex", { ...workerCapabilities(deps.editors, workDir), verbosity: settings.verbosity }), extraSystemPrompt].filter(Boolean).join("\n\n"),
             developerInstructions: codexFirstOutputTitleInstructions(deps.threadNamer?.promptNames(slug) ?? []),
             // No `config` here: the hooks and the reasoning summary are the bridge's to send
             // (codexWorkerThreadConfig), with this start and with every resume after it.
@@ -1249,7 +1259,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           cleanupDispatchFiles(scratchRel, { argv: [], env: {}, prewrite: [] }, sessionId)
           throw new Error(!bridge ? "The ACP bridge is unavailable; cannot start this thread." : `An ACP dispatch needs an agent: pick one in the composer (model \`acp:<agent>\`), got ${JSON.stringify(model ?? null)}.`)
         }
-        const caps = { ...workerCapabilities(deps.editors, workDir), ...(agentId === "antigravity" ? { acpSubAgents: true } : {}) }
+        const caps = { ...workerCapabilities(deps.editors, workDir), ...(agentId === "antigravity" ? { acpSubAgents: true } : {}), verbosity: settings.verbosity }
         const firstPrompt = [loadWorkerPrompt("acp", caps), scratchpadOrientation(sessionId, kind, scratchPath), ntwineConfigBlock(deps.project.dir), deadlineBlock, prompt]
           .filter(Boolean).join("\n\n")
         try {
@@ -1307,7 +1317,7 @@ export function createDispatcher(deps: DispatchDeps): Dispatcher {
           throw new Error("Claude session broker is unavailable; cannot start this thread.")
         }
         const appendSystemPrompt = [
-          loadWorkerPrompt("claude", workerCapabilities(deps.editors, workDir)),
+          loadWorkerPrompt("claude", { ...workerCapabilities(deps.editors, workDir), verbosity: settings.verbosity }),
           scratchpadOrientation(sessionId, kind, scratchPath),
           ntwineConfigBlock(deps.project.dir),
           deadlineBlock,
