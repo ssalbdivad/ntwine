@@ -9,7 +9,7 @@ import type { RequestOrigin } from "./audit.ts"
 import type { AppContext } from "./context.ts"
 import { HOME_WORKSPACE_ID } from "./home-workspace.ts"
 import { openNtwineDatabase } from "./ntwine-db.ts"
-import { createPeerService, type PeerService } from "./peer-service.ts"
+import { createPeerService, PeerRunningError, type PeerService } from "./peer-service.ts"
 import { cwdSlug } from "./project.ts"
 import Database from "./sqlite.ts"
 import { createStorage } from "./storage.ts"
@@ -26,6 +26,14 @@ after(() => rmSync(root, { recursive: true, force: true }))
 
 const origin: RequestOrigin = { via: "direct", remote: "127.0.0.1", session: null, device: "test" }
 
+type TelemetryOverride = {
+  turn?: "in-flight" | "idle"
+  permPrompt?: boolean
+  pendingQuestion?: boolean
+  subAgents?: Array<{ id: string; parentId?: string; state: string }>
+  bgShells?: Array<{ id: string }>
+}
+
 type TestMachine = {
   name: string
   url: string
@@ -40,6 +48,9 @@ type TestMachine = {
   homeCtx: AppContext
   service: PeerService
   activeSlugs: Set<string>
+  warmDaemons: Set<string>
+  telemetryOverrides: Map<string, TelemetryOverride>
+  interruptedSlugs: string[]
   retiredDaemons: string[]
   close: () => Promise<void>
 }
@@ -73,7 +84,7 @@ function readFakeAgyWorkspaceUri(dbPath: string): string {
   }
 }
 
-function makeStubContext(input: {
+type StubContextInput = {
   id: string
   name: string
   dir: string
@@ -81,10 +92,19 @@ function makeStubContext(input: {
   stateDir: string
   db: Database
   activeSlugs: Set<string>
+  warmDaemons: Set<string>
+  telemetryOverrides: Map<string, TelemetryOverride>
+  interruptedSlugs: string[]
   retiredDaemons: string[]
-}): AppContext {
+}
+
+function makeStubContext(input: StubContextInput): AppContext {
   const storage = createStorage(input.db, input.id)
   const tailCache = createTailStateCache(storage.scope)
+  const slugBySessionId = (sessionId: string): string | undefined =>
+    storage.scope
+      .prepare<[string], { slug: string }>("SELECT slug FROM session WHERE project_id = @project_id AND session_id = ?")
+      .get(sessionId)?.slug
   const ctx = {
     project: {
       id: input.id,
@@ -98,12 +118,17 @@ function makeStubContext(input: {
     storage,
     tailCache,
     tailer: {
-      get: (slug: string) => ({
-        turn: input.activeSlugs.has(slug) ? "in-flight" : "idle",
-        lastAssistantAt: "2026-11-30T10:00:00.000Z",
-        subAgents: [],
-        bgShells: [],
-      }),
+      get: (slug: string) => {
+        const over = input.telemetryOverrides.get(slug)
+        return {
+          turn: over?.turn ?? (input.activeSlugs.has(slug) ? "in-flight" : "idle"),
+          lastAssistantAt: "2026-11-30T10:00:00.000Z",
+          permPrompt: over?.permPrompt ?? false,
+          pendingQuestion: over?.pendingQuestion ?? false,
+          subAgents: over?.subAgents ?? [],
+          bgShells: over?.bgShells ?? [],
+        }
+      },
       nudge: () => {},
     },
     board: {
@@ -114,18 +139,41 @@ function makeStubContext(input: {
       emit: () => {},
     },
     claudeBroker: {
-      retireDaemon: ({ sessionId }: { threadSlug: string; sessionId: string }) => {
+      retireDaemon: ({ threadSlug, sessionId }: { threadSlug: string; sessionId: string }) => {
+        input.activeSlugs.delete(threadSlug)
+        input.warmDaemons.delete(threadSlug)
         input.retiredDaemons.push(`claude:${sessionId}`)
-        return false
+        return true
       },
-      isDaemonAlive: () => false,
+      releaseSession: (threadSlug: string, sessionId: string) => {
+        input.activeSlugs.delete(threadSlug)
+        input.warmDaemons.delete(threadSlug)
+        input.retiredDaemons.push(`claude-release:${sessionId}`)
+        return true
+      },
+      isDaemonAlive: (sessionId: string) => {
+        const slug = slugBySessionId(sessionId)
+        return slug !== undefined && (input.activeSlugs.has(slug) || input.warmDaemons.has(slug))
+      },
     },
     acpBridge: {
-      isAgentAlive: () => false,
-      releaseSession: (_slug: string, sessionId: string) => {
+      isAgentAlive: (slug: string) => input.activeSlugs.has(slug) || input.warmDaemons.has(slug),
+      interruptTurn: async (slug: string) => {
+        const wasActive = input.activeSlugs.delete(slug)
+        input.interruptedSlugs.push(`acp:${slug}`)
+        return { interrupted: wasActive }
+      },
+      releaseSession: (slug: string, sessionId: string) => {
+        input.activeSlugs.delete(slug)
+        input.warmDaemons.delete(slug)
         input.retiredDaemons.push(`acp:${sessionId}`)
       },
-      turnLiveness: (slug: string) => ({ turnActive: input.activeSlugs.has(slug), queued: 0 }),
+      turnLiveness: (slug: string) => {
+        const active = input.activeSlugs.has(slug)
+        const warm = input.warmDaemons.has(slug)
+        if (!active && !warm) return undefined
+        return { sessionLive: true, turnActive: active, queued: 0 }
+      },
     },
   }
   return ctx as never
@@ -170,6 +218,9 @@ function createMachine(
 
   const ntwineDb = openNtwineDatabase({ path: join(home, "state", "ui.db") })
   const activeSlugs = new Set<string>()
+  const warmDaemons = new Set<string>()
+  const telemetryOverrides = new Map<string, TelemetryOverride>()
+  const interruptedSlugs: string[] = []
   const retiredDaemons: string[] = []
   const repoCtx = makeStubContext({
     id: repoId,
@@ -179,6 +230,9 @@ function createMachine(
     stateDir: repoStateDir,
     db: ntwineDb.db,
     activeSlugs,
+    warmDaemons,
+    telemetryOverrides,
+    interruptedSlugs,
     retiredDaemons,
   })
   const repoTailCache = createTailStateCache(repoCtx.storage.scope)
@@ -190,6 +244,9 @@ function createMachine(
     stateDir: homeStateDir,
     db: ntwineDb.db,
     activeSlugs,
+    warmDaemons,
+    telemetryOverrides,
+    interruptedSlugs,
     retiredDaemons,
   })
 
@@ -239,6 +296,9 @@ function createMachine(
     homeCtx,
     service: svc,
     activeSlugs,
+    warmDaemons,
+    telemetryOverrides,
+    interruptedSlugs,
     retiredDaemons,
     close: async () => {
       await svc.close()
@@ -480,13 +540,13 @@ describe("opt-in full peer thread sync", () => {
     assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
   })
 
-  it("refuses claimForRun while the thread is active on the peer, and claims with a path note once resting", async () => {
+  it("refuses claimForRun with PeerRunningError while actively running, and claims with a path note once resting", async () => {
     const macRow = mac.repoCtx.storage.getSession("agy-sync-1")!
     // Mark agy-sync-1 actively running on Desktop (its owner).
     desktop.activeSlugs.add("agy-sync-1")
     await assert.rejects(
       mac.service.claimForRun(mac.repoCtx, macRow),
-      /currently running on desktop/,
+      (err: unknown) => err instanceof PeerRunningError && err.peerRunning.peerName === "desktop",
     )
 
     // Once Desktop rests, Mac claims ownership cleanly and gets a one-time stripped path note.
@@ -874,5 +934,146 @@ describe("opt-in full peer thread sync", () => {
     assert.ok(desktop.repoCtx.storage.getSpinoff(secondSpinoffId), "pushing replica must receive merged remote spinoff back in the same cycle")
     assert.equal((await desktop.service.syncNow(macId)).transferredBytes, 0, "follow-up desktop sync must converge to 0 bytes")
     assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0, "follow-up mac sync must converge to 0 bytes")
+  })
+
+  it("takes over immediately when the peer thread is stalled, idle-open, or waiting on human input, and interrupts on forceTakeover", async () => {
+    const slug = "agy-takeover-cases"
+    const sid = "dfdfdfdf-dfdf-4dfd-8dfd-dfdfdfdfdfdf"
+    const agyId = "efefefef-efef-4efe-8efe-efefefefefef"
+
+    desktop.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-11-30T10:05:00.000Z",
+      title_auto: 0,
+      title: "Takeover cases",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.repoCtx.storage.setBackend(slug, "acp")
+    desktop.repoCtx.storage.setAcpAgent(slug, "antigravity")
+    desktop.repoCtx.storage.setAgentSession(slug, agyId)
+    const deskAcpPath = join(desktop.repoStateDir, "acp", `${sid}.jsonl`)
+    mkdirSync(join(deskAcpPath, ".."), { recursive: true })
+    writeFileSync(
+      deskAcpPath,
+      `${JSON.stringify({ kind: "acp-session", at: "2026-11-30T10:00:00.000Z", acpSessionId: agyId, cwd: desktop.repoDir })}\n`,
+    )
+    makeFakeAgyDb(join(desktop.agyHome, "conversations", `${agyId}.db`), `file://${desktop.repoDir}`)
+
+    assert.equal((await mac.service.syncNow(desktopId)).state, "synced")
+    const macRow = mac.repoCtx.storage.getSession(slug)!
+    const deskRow = desktop.repoCtx.storage.getSession(slug)!
+
+    // 1. Stalled on Desktop (transcript ended mid-turn, daemon is dead): Mac takes over immediately!
+    desktop.telemetryOverrides.set(slug, { turn: "in-flight" })
+    await mac.service.claimForRun(mac.repoCtx, macRow)
+    desktop.telemetryOverrides.delete(slug)
+
+    // Hand ownership back to Desktop.
+    await desktop.service.claimForRun(desktop.repoCtx, deskRow)
+
+    // 2. Idle warm daemon open on Desktop (daemon alive, no active turn): Mac takes over immediately and retires it.
+    desktop.warmDaemons.add(slug)
+    const retiredBeforeWarm = desktop.retiredDaemons.length
+    await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.ok(desktop.retiredDaemons.length > retiredBeforeWarm, "idle warm daemon on peer should be retired on takeover")
+    assert.equal(desktop.warmDaemons.has(slug), false)
+
+    // Hand ownership back to Desktop.
+    await desktop.service.claimForRun(desktop.repoCtx, deskRow)
+
+    // 3. Waiting on human permission prompt (daemon alive, turn paused for human): Mac takes over immediately.
+    desktop.activeSlugs.add(slug)
+    desktop.telemetryOverrides.set(slug, { turn: "in-flight", permPrompt: true })
+    await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.equal(desktop.activeSlugs.has(slug), false, "parked daemon waiting on approval should be released on takeover")
+    desktop.telemetryOverrides.delete(slug)
+
+    // Hand ownership back to Desktop.
+    await desktop.service.claimForRun(desktop.repoCtx, deskRow)
+
+    // 4. Actively running on Desktop: plain claimForRun refuses with PeerRunningError, and forceTakeover
+    //    interrupts the running turn, releases the daemon, and pulls newly appended transcript bytes.
+    desktop.activeSlugs.add(slug)
+    writeFileSync(
+      deskAcpPath,
+      readFileSync(deskAcpPath, "utf8") +
+        `${JSON.stringify({ kind: "assistant-text", at: "2026-11-30T10:10:00.000Z", text: "partial-before-interrupt", final: false })}\n`,
+    )
+    await assert.rejects(
+      mac.service.claimForRun(mac.repoCtx, macRow),
+      (err: unknown) => err instanceof PeerRunningError && err.peerRunning.peerName === "desktop",
+    )
+    assert.equal(desktop.activeSlugs.has(slug), true, "refused claim must not disturb the running agent")
+
+    const interruptsBefore = desktop.interruptedSlugs.length
+    await mac.service.claimForRun(mac.repoCtx, macRow, { forceTakeover: true })
+    assert.equal(desktop.interruptedSlugs.length, interruptsBefore + 1, "forceTakeover must interrupt the active ACP turn")
+    assert.equal(desktop.activeSlugs.has(slug), false, "forceTakeover must stop the peer daemon")
+    const macAcpPath = join(mac.repoStateDir, "acp", `${sid}.jsonl`)
+    assert.ok(readFileSync(macAcpPath, "utf8").includes("partial-before-interrupt"), "forceTakeover must pull latest transcript bytes from peer")
+
+    // 5. Claude broker thread with dead daemon (stalled) takes over immediately; live daemon with
+    //    active sub-agent still requires forceTakeover even when waiting on a question.
+    const claudeSlug = "claude-takeover-cases"
+    const claudeSid = "12121212-1212-4212-8212-121212121212"
+    desktop.repoCtx.storage.upsertSession({
+      slug: claudeSlug,
+      session_id: claudeSid,
+      thread_name: threadIdentityName(claudeSlug),
+      spawned_at: "2026-11-30T10:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: "2026-11-30T10:05:00.000Z",
+      title_auto: 0,
+      title: "Claude takeover cases",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.repoCtx.storage.setBackend(claudeSlug, "claude")
+    desktop.repoCtx.storage.setClaudeRuntime(claudeSlug, "broker")
+    const deskClaudeDir = join(desktop.home, ".claude", "projects", cwdSlug(desktop.repoDir))
+    mkdirSync(deskClaudeDir, { recursive: true })
+    writeFileSync(
+      join(deskClaudeDir, `${claudeSid}.jsonl`),
+      `${JSON.stringify({ type: "user", cwd: desktop.repoDir, message: { content: "hi" } })}\n`,
+    )
+    assert.equal((await mac.service.syncNow(desktopId)).state, "synced")
+    const macClaudeRow = mac.repoCtx.storage.getSession(claudeSlug)!
+    const deskClaudeRow = desktop.repoCtx.storage.getSession(claudeSlug)!
+
+    // Stalled Claude daemon (in-flight transcript, daemon dead): immediate takeover.
+    desktop.telemetryOverrides.set(claudeSlug, { turn: "in-flight" })
+    await mac.service.claimForRun(mac.repoCtx, macClaudeRow)
+    desktop.telemetryOverrides.delete(claudeSlug)
+    await desktop.service.claimForRun(desktop.repoCtx, deskClaudeRow)
+
+    // Live Claude daemon with direct sub-agent running (even alongside pendingQuestion): requires forceTakeover.
+    desktop.warmDaemons.add(claudeSlug)
+    desktop.telemetryOverrides.set(claudeSlug, {
+      turn: "idle",
+      pendingQuestion: true,
+      subAgents: [{ id: "child-1", state: "running" }],
+    })
+    await assert.rejects(
+      mac.service.claimForRun(mac.repoCtx, macClaudeRow),
+      (err: unknown) => err instanceof PeerRunningError && err.peerRunning.peerName === "desktop",
+    )
+    await mac.service.claimForRun(mac.repoCtx, macClaudeRow, { forceTakeover: true })
+    assert.equal(desktop.warmDaemons.has(claudeSlug), false, "forceTakeover must release live Claude broker daemon")
+    desktop.telemetryOverrides.delete(claudeSlug)
   })
 })

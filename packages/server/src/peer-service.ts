@@ -29,7 +29,7 @@ import {
 } from "@ntwine/shared"
 import type { AppContext } from "./context.ts"
 import { recordAudit, withRequestOrigin, type AuditLog, type RequestOrigin } from "./audit.ts"
-import { hasHumanSteps, heldQuestionRows, registeredDoneFence } from "./board.ts"
+import { appServerTurnStalled, hasHumanSteps, heldQuestionRows, registeredDoneFence } from "./board.ts"
 import { discoverTranscriptDir } from "./discover.ts"
 import { editedFilesOf } from "./edited-files.ts"
 import { isHomeWorkspace } from "./home-workspace.ts"
@@ -78,7 +78,7 @@ import {
   type SyncProjectInfo,
 } from "./peer-sync.ts"
 import { cwdSlug, workDirOf } from "./project.ts"
-import { isHeldRow, type SessionRow, type ThreadSpinoffRow } from "./storage.ts"
+import { isBrokerClaudeRow, isHeadlessRow, isHeldRow, type SessionRow, type ThreadSpinoffRow } from "./storage.ts"
 import { restingBlock, type RestingBlock } from "./thread-hibernation.ts"
 import { leadingCd, newestTranscriptCwd, resolveThreadWorkingDir } from "./thread-cwd.ts"
 import { BundleError, unpackBundle } from "./thread-bundle.ts"
@@ -164,6 +164,29 @@ export type RemoteHandoffUpdate = {
   summary?: string
 }
 
+export type ClaimForRunOptions = {
+  /** Interrupt an actively running agent on the owning peer and take over the thread locally. */
+  forceTakeover?: boolean
+}
+
+export type PeerRunningDetail = {
+  peerName: string
+}
+
+/**
+ * Thrown by `claimForRun` when an agent is actively running (not waiting/stalled/idle) on the synced
+ * peer that currently owns this thread and `forceTakeover` was not requested. Surfaced in the RPC
+ * error envelope so the UI can prompt the human to interrupt and take over.
+ */
+export class PeerRunningError extends Error {
+  readonly peerRunning: PeerRunningDetail
+  constructor(peerName: string, message?: string) {
+    super(message ?? `This thread is actively running on ${peerName}`)
+    this.name = "PeerRunningError"
+    this.peerRunning = { peerName }
+  }
+}
+
 export interface PeerService {
   state(): PeersState
   mintPairCode(): PeerPairCode
@@ -176,10 +199,12 @@ export interface PeerService {
   notifyChange(projectId?: string, slug?: string): void
   /**
    * Claim ownership before running a follow-up on a synced thread last active on another machine.
-   * Refuses if the thread is currently running on that peer; pulls any un-synced tail; offline-tolerant.
-   * Returns an optional one-time worker path-mapping note when ownership switched machines.
+   * Takes over immediately when no agent is actively running there (open, resting, waiting, or stalled);
+   * throws `PeerRunningError` while an agent is actively executing unless `opts.forceTakeover` is set,
+   * in which case the peer interrupts and stops the agent before handing over. Pulls any un-synced tail;
+   * offline-tolerant. Returns an optional one-time worker path-mapping note when ownership switched machines.
    */
-  claimForRun(ctx: AppContext, row: SessionRow): Promise<{ note?: string }>
+  claimForRun(ctx: AppContext, row: SessionRow, opts?: ClaimForRunOptions): Promise<{ note?: string }>
   setListener(enabled: boolean, port?: number): Promise<PeerListener>
   ping(id: string): Promise<PeerPingResult>
   preview(ctx: AppContext, slug: string, peerId: string): Promise<ThreadMovePreview>
@@ -226,8 +251,16 @@ class PeerRefusal extends Error {
 }
 
 const SYNC_NOT_ENABLED_CODE = "sync-not-enabled"
+const THREAD_RUNNING_ON_PEER_CODE = "thread-running-on-peer"
 const DEFAULT_SYNC_INTERVAL_MS = 15_000
 const SYNC_NUDGE_DEBOUNCE_MS = 1_500
+
+type ThreadActivityState = {
+  /** True while the thread has live work, a pending human approval, or a queued wake (protects background sync). */
+  active: boolean
+  /** True ONLY while an agent is actively executing right now (not waiting on a human, not stalled, not idle). */
+  activelyRunning: boolean
+}
 
 /**
  * No answer at all to a request that acts on nothing (a preview, a ping): the connection failed or timed
@@ -1510,11 +1543,45 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     return { id: ctx.project.id, path: workDir, name: ctx.project.name, key: ids[0]!, identities: ids, home: false }
   }
 
-  /** True only while a thread has a live turn, sub-agent, background shell, pending approval, or undelivered input.
-   *  Resting threads with open questions or done cards return false so they sync immediately. */
-  function isThreadActive(ctx: AppContext, row: SessionRow): boolean {
-    if (isHeldRow(row)) return false
-    if (moving.has(`${ctx.project.id}:${row.slug}`)) return true
+  function isAppServerCodex(row: Pick<SessionRow, "backend" | "codex_runtime">): boolean {
+    return row.backend === "codex" && row.codex_runtime === "app-server"
+  }
+
+  function threadRuntimeActivity(ctx: AppContext, row: SessionRow): ThreadActivityState {
+    if (isHeldRow(row)) return { active: false, activelyRunning: false }
+    if (moving.has(`${ctx.project.id}:${row.slug}`)) return { active: true, activelyRunning: false }
+    if (row.archived === 1 || row.state === "archived" || row.exited === 1) {
+      return { active: false, activelyRunning: false }
+    }
+    if (!isHeadlessRow(row)) return { active: false, activelyRunning: false }
+
+    const telemetry = ctx.tailer.get(row.slug)
+    const acpOpening = row.backend === "acp" && ctx.acpBridge?.isOpening?.(row.session_id) === true
+    const acpLive = row.backend === "acp" ? ctx.acpBridge?.turnLiveness(row.slug, row.session_id) : undefined
+    const codexLive = isAppServerCodex(row) ? ctx.codexAppServer?.turnLiveness(row.slug, row.session_id) : undefined
+    const codexBgExecs = isAppServerCodex(row) ? (ctx.codexAppServer?.backgroundExecs(row.slug, row.session_id).length ?? 0) : 0
+
+    // Dead / stalled daemon checks (matching board.ts headlessStalled): once a daemon is gone,
+    // a stale in-flight transcript turn, sub-agent, shell, or pending approval is NOT live work.
+    if (row.backend === "acp" && ctx.acpBridge) {
+      const acpAlive = acpOpening
+        || acpLive?.sessionLive === true
+        || acpLive?.turnActive === true
+        || (acpLive?.queued ?? 0) > 0
+        || ctx.acpBridge.isAgentAlive(row.slug, row.session_id)
+      if (!acpAlive) return { active: false, activelyRunning: false }
+    }
+    if (isBrokerClaudeRow(row) && ctx.claudeBroker && !ctx.claudeBroker.isDaemonAlive(row.session_id)) {
+      return { active: false, activelyRunning: false }
+    }
+    if (isAppServerCodex(row) && ctx.codexAppServer) {
+      const nativeFailure = Boolean(codexLive?.providerError && !codexLive.providerError.retrying && !codexLive.bridgeTurn)
+      const codexStalled = !nativeFailure && appServerTurnStalled(codexLive, telemetry?.lastActivityAt, Date.now())
+      if (!codexLive?.bridgeTurn && codexBgExecs === 0 && (nativeFailure || codexStalled || !codexLive)) {
+        return { active: false, activelyRunning: false }
+      }
+    }
+
     let pendingInteractions = 0
     try {
       pendingInteractions = ctx.storage.interactions.listPending({
@@ -1523,33 +1590,58 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         sessionId: row.session_id,
       }).length
     } catch {
-      return true
+      return { active: true, activelyRunning: false }
     }
-    const telemetry = ctx.tailer.get(row.slug)
+
     const block = restingBlock({ row, telemetry, pendingInteractions })
-    if (
-      block === "turn-in-flight" ||
-      block === "sub-agents" ||
-      block === "background-shells" ||
-      block === "undelivered-input" ||
-      block === "pending-approval"
-    ) {
-      return true
-    }
+    const waitingOnHuman =
+      pendingInteractions > 0
+      || telemetry?.permPrompt === true
+      || telemetry?.pendingAsk !== undefined
+      || telemetry?.pendingQuestion === true
+      || block === "awaiting-a-human"
+      || block === "pending-approval"
+
+    const hasLiveWork =
+      block === "sub-agents"
+      || block === "background-shells"
+      || codexBgExecs > 0
+
+    let turnLive = false
     if (row.backend === "acp") {
-      if (ctx.acpBridge?.isOpening?.(row.session_id)) return true
-      const live = ctx.acpBridge?.turnLiveness(row.slug, row.session_id)
-      if (live && (live.turnActive || live.queued > 0)) return true
+      if (acpOpening) {
+        turnLive = true
+      } else if (acpLive) {
+        turnLive = acpLive.turnActive || acpLive.queued > 0
+      } else {
+        turnLive = block === "turn-in-flight" || block === "undelivered-input"
+      }
+    } else if (isAppServerCodex(row)) {
+      turnLive = codexLive?.bridgeTurn === true || block === "turn-in-flight" || block === "undelivered-input"
+    } else {
+      turnLive = block === "turn-in-flight" || block === "undelivered-input"
     }
-    if (row.backend === "codex") {
-      if (ctx.codexAppServer?.turnLiveness(row.slug, row.session_id)?.bridgeTurn) return true
-      if ((ctx.codexAppServer?.backgroundExecs(row.slug, row.session_id).length ?? 0) > 0) return true
-    }
+
     const answeredAt = Date.parse(telemetry?.lastAssistantAt ?? "")
-    if (pendingWakes(ctx.storage.db, ctx.project.id, row.slug, Number.isFinite(answeredAt) ? answeredAt : undefined) > 0) {
-      return true
-    }
-    return false
+    const hasPendingWakes = pendingWakes(ctx.storage.db, ctx.project.id, row.slug, Number.isFinite(answeredAt) ? answeredAt : undefined) > 0
+
+    const active =
+      hasLiveWork
+      || turnLive
+      || pendingInteractions > 0
+      || telemetry?.permPrompt === true
+      || telemetry?.pendingAsk !== undefined
+      || hasPendingWakes
+
+    const activelyRunning = hasLiveWork || (turnLive && !waitingOnHuman)
+
+    return { active, activelyRunning }
+  }
+
+  /** True while a thread has live work, a pending human approval, or a queued wake.
+   *  Resting and stalled threads return false so they sync immediately. */
+  function isThreadActive(ctx: AppContext, row: SessionRow): boolean {
+    return threadRuntimeActivity(ctx, row).active
   }
 
   async function retireIdleDaemon(ctx: AppContext, row: SessionRow): Promise<void> {
@@ -1566,6 +1658,55 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         await new Promise((done) => setTimeout(done, 100))
       }
     }
+  }
+
+  /** Interrupt any active turn and stop/retire the local daemon before handing ownership to a peer.
+   *  Used on sync-claim when the thread is idle/waiting/stalled (cleans up warm daemons or dangling
+   *  permission prompts) and when the human explicitly confirmed an interrupt-and-takeover. */
+  async function stopAndRetireForTakeover(ctx: AppContext, row: SessionRow): Promise<boolean> {
+    let stopped = false
+    if (row.backend === "acp") {
+      const acp = ctx.acpBridge
+      if (acp) {
+        const live = acp.turnLiveness(row.slug, row.session_id)
+        const hadTurn = live?.turnActive === true
+        const wasAlive = hadTurn || acp.isOpening?.(row.session_id) === true || acp.isAgentAlive(row.slug, row.session_id)
+        if (hadTurn && typeof acp.interruptTurn === "function") {
+          await acp.interruptTurn(row.slug, row.session_id)
+          stopped = true
+        }
+        if (wasAlive) {
+          acp.releaseSession(row.slug, row.session_id, "session-deleted")
+          stopped = true
+          for (let waited = 0; waited < 3_000 && acp.isAgentAlive(row.slug, row.session_id); waited += 100) {
+            await new Promise((done) => setTimeout(done, 100))
+          }
+        }
+      }
+    } else if (isAppServerCodex(row)) {
+      const codex = ctx.codexAppServer
+      if (codex?.turnLiveness(row.slug, row.session_id)?.bridgeTurn) {
+        await codex.interruptTurn(row.slug, row.session_id)
+        stopped = true
+      }
+    } else if (ctx.claudeBroker) {
+      const broker = ctx.claudeBroker
+      if (broker.isDaemonAlive(row.session_id)) {
+        if (typeof broker.releaseSession === "function") {
+          broker.releaseSession(row.slug, row.session_id, "session-deleted")
+        } else {
+          broker.retireDaemon({ threadSlug: row.slug, sessionId: row.session_id })
+        }
+        stopped = true
+        for (let waited = 0; waited < 3_000 && broker.isDaemonAlive(row.session_id); waited += 100) {
+          await new Promise((done) => setTimeout(done, 100))
+        }
+      }
+    }
+    if (stopped) {
+      ctx.board.refresh()
+    }
+    return stopped
   }
 
   function requireSyncEnabledForPeer(peer: PeerRecord): void {
@@ -1941,7 +2082,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     syncNudgeTimer.unref?.()
   }
 
-  async function claimForRun(ctx: AppContext, row: SessionRow): Promise<{ note?: string }> {
+  async function claimForRun(ctx: AppContext, row: SessionRow, opts?: ClaimForRunOptions): Promise<{ note?: string }> {
     const ws = syncWorkspaceForCtx(ctx)
     if (!ws) return {}
     const anySync = store.list().some((peer) => peer.syncThreads)
@@ -1973,7 +2114,9 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       return note ? { note } : {}
     }
 
-    // Another machine ran the last turn on this synced thread: verify it isn't running there right now.
+    // Another machine ran the last turn on this synced thread: verify whether an agent is actively running
+    // there right now. When it is idle, waiting, or stalled, claim immediately; when an agent is actively
+    // executing, refuse with PeerRunningError unless the human confirmed forceTakeover.
     const ownerPeer = store.get(rec.ownerPeerId)
     if (ownerPeer?.syncThreads && ownerPeer.url) {
       try {
@@ -1985,17 +2128,27 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         const claimed = await call(
           ownerPeer,
           "sync-claim",
-          { identities: ws.identities, home: ws.home, slug: row.slug, sessionId: row.session_id, filesKey: localDigest },
-          { timeoutMs: 4_000, acts: true },
+          {
+            identities: ws.identities,
+            home: ws.home,
+            slug: row.slug,
+            sessionId: row.session_id,
+            filesKey: localDigest,
+            ...(opts?.forceTakeover ? { force: true } : {}),
+          },
+          { timeoutMs: opts?.forceTakeover ? 25_000 : 4_000, acts: true },
         ) as { ok?: boolean; needsPull?: boolean } | null
         // Pull any last-second turns (or the full conversation DB after a partial active sync) before launching locally.
         if (claimed?.needsPull || rec.partialActive) {
           await pullSingleThread(ownerPeer, ctx, ws, row.slug, false).catch(() => {})
         }
       } catch (error) {
-        // Only a sealed refusal from the peer (e.g. turn actively running there) blocks local continuation;
+        // Only a sealed refusal from the peer (e.g. agent actively running there) blocks local continuation;
         // an unreachable/offline peer lets the human continue working locally offline.
         if (error instanceof PeerRefusal && error.code !== SYNC_NOT_ENABLED_CODE) {
+          if (error.code === THREAD_RUNNING_ON_PEER_CODE) {
+            throw new PeerRunningError(ownerPeer.name, error.message)
+          }
           throw new Error(error.message)
         }
       }
@@ -2156,22 +2309,31 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
   async function onSyncClaim(peer: PeerRecord, args: Record<string, unknown>): Promise<unknown> {
     const { ctx, ws, slug } = await resolveSyncTarget(peer, args)
     const sessionId = typeof args.sessionId === "string" ? args.sessionId : ""
+    const force = args.force === true
     const row = ctx.storage.getSession(slug)
     if (!row || (sessionId && row.session_id !== sessionId)) {
       return { ok: true }
     }
-    if (isThreadActive(ctx, row)) {
-      throw new Error(`This thread is currently running on ${name}; wait for it to rest before continuing there`)
+    if (moving.has(`${ctx.project.id}:${row.slug}`)) {
+      throw new Error(`This thread is currently being moved on ${name}; try again in a moment`)
     }
-    await retireIdleDaemon(ctx, row)
+    if (!force && threadRuntimeActivity(ctx, row).activelyRunning) {
+      throw new PeerRefusal(
+        `This thread is actively running on ${name}`,
+        THREAD_RUNNING_ON_PEER_CODE,
+      )
+    }
+    const stopped = await stopAndRetireForTakeover(ctx, row)
     // Check if our files moved past what the claiming machine last synced so it can pull the final delta.
+    // Always request a pull after stopping/interrupting a live daemon so freshly flushed transcript or DB
+    // bytes written since the last sync cycle arrive before the peer opens its next turn.
     const remoteFilesKey = typeof args.filesKey === "string" ? args.filesKey : ""
     const localFiles = syncStore.listCachedFiles(ws.key, slug)
     const ownFilesKey = localFiles
       .map((f) => `${f.root}\0${f.rel}\0${f.originSize}\0${f.originSha256}`)
       .sort()
       .join("\n")
-    const needsPull = ownFilesKey.length > 0 && ownFilesKey !== remoteFilesKey
+    const needsPull = force || stopped || (ownFilesKey.length > 0 && ownFilesKey !== remoteFilesKey)
     // Mark that the peer is taking ownership so we won't stomp its upcoming turn.
     const prev = syncStore.getThreadSync(ws.key, slug)
     syncStore.upsertThreadSync({

@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { assertMutationAllowedDuringControlPlaneTransition, CONTROL_PLANE_RESTARTING_MESSAGE, isKeptDeliveryError, isRetryableRpcError, parseRpcResponse, routeCall } from "./rpc.ts"
+import { assertMutationAllowedDuringControlPlaneTransition, CONTROL_PLANE_RESTARTING_MESSAGE, isKeptDeliveryError, isRetryableRpcError, parseRpcResponse, peerRunningErrorInfo, routeCall } from "./rpc.ts"
 import { setHomeFocus } from "../lib/base-path.ts"
 import { store } from "../store.ts"
 
@@ -45,6 +45,15 @@ test("a kept follow-up failure is readable on the thrown error", async () => {
   assert.equal((kept as Error).message, "cold resume failed")
   const plain = await parseRpcResponse(new Response(JSON.stringify({ error: "stale tab" }), { status: 500 }), "followUp").then(() => null, (e: unknown) => e)
   assert.equal(isKeptDeliveryError(plain), false)
+  assert.equal(peerRunningErrorInfo(plain), undefined)
+
+  const running = await parseRpcResponse(
+    new Response(JSON.stringify({ error: "This thread is actively running on Davids-MacBook-Pro", peerRunning: { peerName: "Davids-MacBook-Pro" } }), { status: 500 }),
+    "followUp",
+  ).then(() => null, (e: unknown) => e)
+  assert.deepEqual(peerRunningErrorInfo(running), { peerName: "Davids-MacBook-Pro" })
+  assert.equal(isRetryableRpcError(running), false)
+  assert.equal(isKeptDeliveryError(running), false)
 })
 
 // ── A PAGE WITH NO PROJECT BOUND REFUSES A CALL THAT NEEDS ONE (routeCall) ─────────────────────────

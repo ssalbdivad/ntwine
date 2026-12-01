@@ -21,6 +21,7 @@ import { NewThreadDialog } from "./components/NewThreadModal.tsx"
 import { useGithubStatus } from "./hooks/useGithubStatus.ts"
 import { SettingsDrawer } from "./components/SettingsDrawer.tsx"
 import { RunningTimeLimitHost } from "./components/RunningTimeLimitDialog.tsx"
+import { PeerTakeoverHost } from "./components/PeerTakeoverDialog.tsx"
 import { CommandPalette } from "./components/CommandPalette.tsx"
 import { ErrorBoundary } from "./components/ErrorBoundary.tsx"
 import { RestartOverlay } from "./components/RestartOverlay.tsx"
@@ -310,7 +311,7 @@ export const App = memo(function App() {
     </ErrorBoundary>
   ), [])
   const layers = useMemo(() => <><DrawerStack /><PendingThreadSheet /></>, [])
-  const chrome = useMemo(() => <><CommandPalette /><RunningTimeLimitHost /></>, [])
+  const chrome = useMemo(() => <><CommandPalette /><RunningTimeLimitHost /><PeerTakeoverHost /></>, [])
 
   return (
     <>

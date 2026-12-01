@@ -30,6 +30,7 @@ import { restartWorker } from "../lib/restartWorker.ts"
 import { useDevNtwineBuild } from "../lib/devBuild.ts"
 import { offersRestartWorker } from "../lib/threadMaintenance.ts"
 import { deliverProjectFollowUp } from "../lib/projectFollowUp.ts"
+import { isPeerTakeoverCancelledError } from "../lib/peerTakeover.ts"
 import { projectMarkdownScope, type QueuesProject } from "../lib/allQueues.ts"
 import { profileGridDisplayParts } from "../lib/profileGrid.ts"
 import { contextLine, displayUrl, effortWord, isLoopbackUrl } from "../lib/mobileThread.ts"
@@ -188,7 +189,10 @@ function ActionsList({ thread, title, setView, dismiss, onArchived, project }: {
     if (!project) return retrySession(queryClient, thread.id)
     return deliverProjectFollowUp({ projectId: project.id, projectDir: project.projectDir, slug: thread.id, sessionId: thread.sessionId }, STALLED_RETRY_MESSAGE)
       .then(() => { showToast("Retrying…"); afterWrite() })
-      .catch((error: unknown) => showToast(`Retry failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`))
+      .catch((error: unknown) => {
+        if (isPeerTakeoverCancelledError(error)) return
+        showToast(`Retry failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`)
+      })
   }
   const copyLink = () => {
     // The thread's own project's address: the page's for a thread of the page, the row's project's otherwise.

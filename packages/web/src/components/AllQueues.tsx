@@ -78,6 +78,7 @@ import { QuotaAlerts } from "./QuotaAlert.tsx"
 import { Tooltip } from "./Tooltip.tsx"
 import { isLimitPaused } from "../lib/limitPause.ts"
 import { deliverProjectFollowUp } from "../lib/projectFollowUp.ts"
+import { isPeerTakeoverCancelledError } from "../lib/peerTakeover.ts"
 import { STALLED_RETRY_MESSAGE } from "../lib/retrySession.ts"
 import { ProjectSquare, warmProjectIcon } from "./ProjectSquare.tsx"
 import { SIDEBAR_COLUMN_CLASS, SIDEBAR_SLOT_CLASS } from "./Sidebar.tsx"
@@ -1120,7 +1121,7 @@ function ResumePaused({ entries, leaving }: { entries: readonly QueueEntry[]; le
     })
     showToast(paused.length === 1 ? "Continuing 1 thread…" : `Continuing ${paused.length} threads…`)
     void Promise.allSettled(sends).then((results) => {
-      const failed = results.filter((result) => result.status === "rejected").length
+      const failed = results.filter((result) => result.status === "rejected" && !isPeerTakeoverCancelledError(result.reason)).length
       if (failed > 0) showToast(`${failed} of ${results.length} could not be continued`)
       void queryClient.invalidateQueries({ queryKey: ["projectsQueues"] })
     })

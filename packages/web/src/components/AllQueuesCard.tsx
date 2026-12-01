@@ -37,6 +37,7 @@ import { restoreContextItems, takeContextItems, useStagedContextSources, useStag
 import { openLocalPath } from "../lib/local-file-links.ts"
 import { pageUnloading } from "../lib/pendingSends.ts"
 import { deliverProjectFollowUp, type ProjectFollowUpOptions } from "../lib/projectFollowUp.ts"
+import { isPeerTakeoverCancelledError } from "../lib/peerTakeover.ts"
 import { STALLED_RETRY_MESSAGE } from "../lib/retrySession.ts"
 import { parseAccountAlias } from "../lib/signIn.ts"
 import { TRANSCRIPT_META_LABEL_CLASS, transcriptMetaChevronClass } from "../lib/transcriptMetaLabels.ts"
@@ -979,6 +980,7 @@ function RetryButton({ project, thread, onSent, onLanded, onFailed }: { project:
     },
     onError: (error) => {
       onFailed()
+      if (isPeerTakeoverCancelledError(error)) return
       showToast(`Retry failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`)
     },
   })
@@ -1015,6 +1017,7 @@ function QueueLimitPause({ project, thread, pause, onSent, onLanded, onFailed }:
     },
     onError: (error) => {
       onFailed()
+      if (isPeerTakeoverCancelledError(error)) return
       showToast(`Continue failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`)
     },
   })
@@ -1245,7 +1248,7 @@ function useCardReply(project: QueuesProject, thread: ThreadView, onLanded: () =
       void queryClient.invalidateQueries({ queryKey: ["projectsQueues"] })
     },
     (error: unknown) => {
-      if (!pageUnloading()) showToast(`Reply failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`)
+      if (!pageUnloading() && !isPeerTakeoverCancelledError(error)) showToast(`Reply failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`)
       throw error
     },
   ), [onLanded, project, queryClient, thread])
@@ -1464,6 +1467,7 @@ function ReplyBox({ project, thread, onSent, onLanded, onFailed, onTerminal, fil
       restoreContextItems(key, staged)
       taken?.onRollback(isKeptDeliveryError(cause))
       onFailed()
+      if (isPeerTakeoverCancelledError(cause)) return
       const reason = cause instanceof Error ? cause.message : "The reply could not be sent."
       // A TOAST as well as the inline line: by the time a failure lands the card has usually finished its
       // exit, and the one that comes back is a fresh mount that never saw this error.

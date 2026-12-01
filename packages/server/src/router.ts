@@ -1940,10 +1940,15 @@ export function createRouter(ctx: AppContext) {
     return row
   }
 
+  type DeliverFollowUpOpts = {
+    release?: boolean
+    syncClaim?: { note?: string }
+  }
+
   // THE FOLLOW-UP DELIVERY, shared by the operator's `followUp` (through sendFollowUp) and the release of a
   // message held for the thread's rest (releaseHeldFollowUps): both are a message into a thread's next
   // turn, and a second copy of this path would be a second set of runtime branches to keep in step.
-  function deliverFollowUp(input: z.infer<typeof FollowUpInput>, opts: { release?: boolean } = {}): Promise<void> {
+  function deliverFollowUp(input: z.infer<typeof FollowUpInput>, opts: DeliverFollowUpOpts = {}): Promise<void> {
     return keepFailedFollowUp(input, opts, async (openWriteAhead) => {
       // Every follow-up crosses a TYPED CONTROL CHANNEL now, never a terminal: a codex row goes to the
       // app-server bridge and a claude row to the session broker, each of which owns its own
@@ -1978,9 +1983,13 @@ export function createRouter(ctx: AppContext) {
         throw new Error("Wait for the current permission change to finish before sending a follow-up")
       }
       // If this thread arrived via full peer sync and was last run on another machine, claim ownership
-      // before opening write-ahead or launching a turn: refuses if a turn is active there, pulls any
-      // last-second delta, and carries a one-time path-mapping note when ownership changes machines.
-      const syncClaim = row && ctx.peers ? await ctx.peers.claimForRun(ctx, row) : undefined
+      // before opening write-ahead or launching a turn: refuses with PeerRunningError if an agent is
+      // actively running there (unless forceTakeover is set), takes over immediately when idle/waiting/
+      // stalled, pulls any last-second delta, and carries a one-time path-mapping note on machine switch.
+      const syncClaim = opts.syncClaim
+        ?? (row && ctx.peers
+          ? await ctx.peers.claimForRun(ctx, row, input.forceTakeover ? { forceTakeover: true } : undefined)
+          : undefined)
       // The operator's "Restart worker" verb, enforced HERE and not only in the UI that offers it: a
       // stale tab holds a button whose preconditions may have expired since it rendered.
       //
@@ -2468,6 +2477,7 @@ export function createRouter(ctx: AppContext) {
   async function sendFollowUp(input: z.infer<typeof FollowUpInput>): Promise<void> {
     const answers = input.answers ?? []
     let message = input.message
+    let preClaimed: { note?: string } | undefined
     const replay = input.deliveryId ? deliveryItem(ctx.storage, input.slug, input.deliveryId) : null
     if (replay) {
       message = replay.text
@@ -2479,6 +2489,9 @@ export function createRouter(ctx: AppContext) {
       const row = currentOwnedSession(input.slug, input.sessionId)
       if (hasPendingPermissionChange(row)) {
         throw new Error("Wait for the current permission change to finish before sending a follow-up")
+      }
+      if (ctx.peers && !isHeldRow(row)) {
+        preClaimed = await ctx.peers.claimForRun(ctx, row, input.forceTakeover ? { forceTakeover: true } : undefined)
       }
       const settled = settleQuestionAnswers(input.slug, answers, Date.now(), { delivered: true })
       await applyMcpGrants(input.slug, settled)
@@ -2508,7 +2521,7 @@ export function createRouter(ctx: AppContext) {
         }
       }
     }
-    return deliverFollowUp(send)
+    return deliverFollowUp(send, preClaimed ? { syncClaim: preClaimed } : undefined)
   }
 
   // RELEASE WHAT NTWINE IS HOLDING FOR THIS THREAD'S REST, oldest first, through the ordinary follow-up

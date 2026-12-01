@@ -30,6 +30,7 @@ import { readProjectIdFile, writeProjectIdFile } from "./project-root.ts"
 import { findByPath, listProjects, registerProject } from "./project-registry.ts"
 import { createThreadNamer } from "./thread-names.ts"
 import { createStorage, type SessionRow } from "./storage.ts"
+import { PeerRunningError, type ClaimForRunOptions, type PeerService } from "./peer-service.ts"
 import type { AppContext } from "./context.ts"
 import type { Project } from "./project.ts"
 import type { Tailer } from "./tailer.ts"
@@ -2363,4 +2364,58 @@ test("a stale tab's answers settle nothing", async () => {
   }))
   assert.equal(h.storage.getThreadQuestion("qst_store")?.state, "open")
   h.storage.close()
+})
+
+test("followUp serializes PeerRunningError in the RPC envelope, leaves answers unsettled, and forwards forceTakeover", async () => {
+  const { h, slug, sid, sent, ledger, setTurn } = holdHarness()
+  setTurn("idle")
+  ask(h, slug, "qst_store", "Which store?")
+  const claimCalls: Array<ClaimForRunOptions | undefined> = []
+  h.ctx.peers = {
+    blocked: () => undefined,
+    notifyChange: () => {},
+    claimForRun: async (_ctx, _row, opts) => {
+      claimCalls.push(opts)
+      if (!opts?.forceTakeover) throw new PeerRunningError("Davids-MacBook-Pro")
+      return {}
+    },
+  } satisfies Partial<PeerService> as never
+
+  try {
+    const app = new Hono()
+    mountRouter(app, "/_ntwine/rpc", h.router)
+
+    const payload = {
+      slug,
+      sessionId: sid,
+      deliveryId: "d-peer-running",
+      message: "take over here",
+      answers: [{ questionId: "qst_store", question: "Which store?", chosen: ["SQLite"] }],
+    }
+    const refused = await app.request("/_ntwine/rpc/followUp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(refused.status, 500)
+    const body = await refused.json() as { error: string; kept?: boolean; peerRunning?: { peerName: string } }
+    assert.deepEqual(body.peerRunning, { peerName: "Davids-MacBook-Pro" })
+    assert.equal(body.kept, undefined, "refused peer claim must not open a failed delivery ledger entry")
+    assert.equal(h.storage.getThreadQuestion("qst_store")?.state, "open", "refused peer claim must leave answers unsettled")
+    assert.equal(ledger().length, 0)
+    assert.equal(sent.length, 0)
+
+    const confirmed = await app.request("/_ntwine/rpc/followUp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...payload, forceTakeover: true }),
+    })
+    assert.equal(confirmed.status, 200)
+    assert.deepEqual(claimCalls, [undefined, { forceTakeover: true }])
+    assert.equal(h.storage.getThreadQuestion("qst_store")?.state, "answered")
+    assert.equal(sent.length, 1)
+    assert.ok(sent[0].text.includes("take over here"))
+  } finally {
+    h.storage.close()
+  }
 })

@@ -26,6 +26,17 @@ export function isKeptDeliveryError(error: unknown): boolean {
   return (error as { deliveryKept?: unknown } | null)?.deliveryKept === true
 }
 
+export type PeerRunningInfo = { peerName: string }
+
+/** Structured refusal when a follow-up targets a synced thread with an agent actively running on a peer. */
+export function peerRunningErrorInfo(error: unknown): PeerRunningInfo | undefined {
+  const info = (error as { peerRunning?: unknown } | null)?.peerRunning
+  if (info && typeof info === "object" && typeof (info as { peerName?: unknown }).peerName === "string") {
+    return { peerName: (info as { peerName: string }).peerName }
+  }
+  return undefined
+}
+
 function markRetryable(error: Error): Error {
   Object.defineProperty(error, "retryableRpc", { value: true, enumerable: false })
   return error
@@ -45,9 +56,9 @@ export function assertMutationAllowedDuringControlPlaneTransition(type: ProcType
 // non-whitespace character after JSON". Name that operational fix directly.
 export async function parseRpcResponse(res: Response, name: string): Promise<unknown> {
   const body = await res.text()
-  let json: { result?: unknown; error?: unknown; retryable?: unknown; kept?: unknown }
+  let json: { result?: unknown; error?: unknown; retryable?: unknown; kept?: unknown; peerRunning?: unknown }
   try {
-    json = JSON.parse(body) as { result?: unknown; error?: unknown; retryable?: unknown; kept?: unknown }
+    json = JSON.parse(body) as { result?: unknown; error?: unknown; retryable?: unknown; kept?: unknown; peerRunning?: unknown }
   } catch {
     if (res.status === 404 || res.status === 405) {
       throw new Error("ntwine server restart required — this control is newer than the running server")
@@ -65,6 +76,12 @@ export async function parseRpcResponse(res: Response, name: string): Promise<unk
   if (!res.ok) {
     const error = new Error(typeof json.error === "string" ? json.error : `RPC ${name} failed`)
     if (json.kept === true) Object.defineProperty(error, "deliveryKept", { value: true, enumerable: false })
+    if (json.peerRunning && typeof json.peerRunning === "object" && typeof (json.peerRunning as { peerName?: unknown }).peerName === "string") {
+      Object.defineProperty(error, "peerRunning", {
+        value: { peerName: (json.peerRunning as { peerName: string }).peerName },
+        enumerable: false,
+      })
+    }
     throw json.retryable === true ? markRetryable(error) : error
   }
   return json.result

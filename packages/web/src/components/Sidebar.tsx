@@ -18,6 +18,7 @@ import { ProviderMark } from "./ProviderMark.tsx"
 import { ProjectSquare } from "./ProjectSquare.tsx"
 import { STALLED_RETRY_MESSAGE, retrySession } from "../lib/retrySession.ts"
 import { deliverProjectFollowUp } from "../lib/projectFollowUp.ts"
+import { isPeerTakeoverCancelledError } from "../lib/peerTakeover.ts"
 import { useThreadApi, useThreadIsForeignToPage, useThreadProjectDir, useThreadProjectId } from "../api/threadApi.tsx"
 import { formatAutoSnoozedUntil, formatUserSnooze } from "../lib/snooze.ts"
 import { ScheduleMark } from "./ScheduleMark.tsx"
@@ -650,7 +651,10 @@ function RowRetryButton({ t }: { t: ThreadView }) {
     if (!scopedProject) return retrySession(queryClient, slug)
     return deliverProjectFollowUp({ projectId: scopedProject, projectDir: scopedDir, slug, sessionId: t.sessionId }, STALLED_RETRY_MESSAGE)
       .then(() => { showToast("Retrying…"); afterWrite() })
-      .catch((error: unknown) => showToast(`Retry failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`))
+      .catch((error: unknown) => {
+        if (isPeerTakeoverCancelledError(error)) return
+        showToast(`Retry failed: ${(error instanceof Error ? error.message : "unknown error").slice(0, 80)}`)
+      })
   }
   return (
     <Tooltip label="Retry — resume this session where it left off">

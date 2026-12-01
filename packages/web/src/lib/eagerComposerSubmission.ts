@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useState } from "react"
 import { useQueryClient, type QueryClient } from "@tanstack/react-query"
 import type { QuestionAnswer } from "@ntwine/shared"
-import { isKeptDeliveryError, isRetryableRpcError, rpc, rpcAtBase } from "../api/rpc.ts"
+import { isKeptDeliveryError, isRetryableRpcError, peerRunningErrorInfo, rpc, rpcAtBase } from "../api/rpc.ts"
+import { confirmPeerTakeover, hasPeerTakeoverHost, isPeerTakeoverCancelledError } from "./peerTakeover.ts"
 import { appendQueuedMessage, removeQueuedMessage } from "../hooks.ts"
 import { showToast, store, threadBySlug } from "../store.ts"
 import { apiBase } from "./base-path.ts"
@@ -41,10 +42,14 @@ export type EagerFollowUpCallbacks = {
   // "Send to queue": ntwine holds the message until the agent rests (FollowUpInput.hold).
   hold?: boolean
 }
-type FollowUpExtras = { answers?: QuestionAnswer[]; hold?: boolean }
+type FollowUpExtras = { answers?: QuestionAnswer[]; hold?: boolean; forceTakeover?: boolean }
 // Only the fields that are set, so a plain follow-up's request body is byte-for-byte what it was.
 function followUpExtras(extras: FollowUpExtras): FollowUpExtras {
-  return { ...(extras.answers?.length ? { answers: extras.answers } : {}), ...(extras.hold ? { hold: true } : {}) }
+  return {
+    ...(extras.answers?.length ? { answers: extras.answers } : {}),
+    ...(extras.hold ? { hold: true } : {}),
+    ...(extras.forceTakeover ? { forceTakeover: true } : {}),
+  }
 }
 
 export function beginEagerSubmission({
@@ -230,12 +235,36 @@ export function sendFollowUpAttempt(
   ) as Promise<void>).finally(() => clearTimeout(timer))
 }
 
-function deliverFollowUp(target: SendTarget, slug: string, message: string, deliveryId: string, freshProcess?: boolean, interrupt?: boolean, supersedes?: string, extras?: FollowUpExtras): Promise<void> {
-  return withDeliveryRetry(
-    () => sendFollowUpAttempt(slug, message, deliveryId, freshProcess, interrupt, DELIVERY_SEND_TIMEOUT_MS, target, supersedes, extras),
-    // The steering hint is the page's, keyed by slug: only while the page is still the send's project.
-    () => { if (apiBase() === target.base) markSteered(slug) },
-  )
+function deliverFollowUp(
+  target: SendTarget,
+  slug: string,
+  message: string,
+  deliveryId: string,
+  freshProcess?: boolean,
+  interrupt?: boolean,
+  supersedes?: string,
+  extras?: FollowUpExtras,
+  pendingEntry?: PendingSend,
+): Promise<void> {
+  const reanchor = () => { if (apiBase() === target.base) markSteered(slug) }
+  const attemptWith = (attemptExtras?: FollowUpExtras) =>
+    withDeliveryRetry(
+      () => sendFollowUpAttempt(slug, message, deliveryId, freshProcess, interrupt, DELIVERY_SEND_TIMEOUT_MS, target, supersedes, attemptExtras),
+      reanchor,
+    )
+  return attemptWith(extras).catch(async (error: unknown) => {
+    const running = peerRunningErrorInfo(error)
+    if (!running || extras?.forceTakeover || !hasPeerTakeoverHost()) throw error
+    // Do not auto-replay an unconfirmed takeover across a page reload while the dialog is open.
+    if (pendingEntry) pendingSends.remove(deliveryId)
+    await confirmPeerTakeover({
+      peerName: running.peerName,
+      runTakeover: () => {
+        if (pendingEntry) pendingSends.add(pendingEntry)
+        return attemptWith({ ...extras, forceTakeover: true })
+      },
+    })
+  })
 }
 
 // THE follow-up send, hook-free so that EVERY surface which starts a turn goes through it — including
@@ -266,15 +295,16 @@ export function sendEagerFollowUp(
   const held = callbacks.hold === true && !callbacks.interrupt && threadBySlug(store.board, slug)?.runtime === "running"
   const deliveryId = newDeliveryId()
   const target = sendTarget(slug)
+  const pendingEntry: PendingSend = {
+    deliveryId, apiBase: target.base, projectDir: store.board?.projectDir, slug,
+    sessionId: target.sessionId, message,
+    freshProcess: callbacks.freshProcess, interrupt: callbacks.interrupt, at: Date.now(),
+    // A replay must carry what the send carried: the staged answers it settles, and a held send's hold.
+    ...followUpExtras({ answers, hold: callbacks.hold }),
+  }
   beginEagerSubmission({
     optimistic: () => {
-      pendingSends.add({
-        deliveryId, apiBase: target.base, projectDir: store.board?.projectDir, slug,
-        sessionId: target.sessionId, message,
-        freshProcess: callbacks.freshProcess, interrupt: callbacks.interrupt, at: Date.now(),
-        // A replay must carry what the send carried: the staged answers it settles, and a held send's hold.
-        ...followUpExtras({ answers, hold: callbacks.hold }),
-      })
+      pendingSends.add(pendingEntry)
       callbacks.onOptimistic?.()
       appendQueuedMessage(queryClient, slug, shown, { deliveryId, held })
       // The row is working again the instant the operator commits, not when the injection
@@ -285,7 +315,7 @@ export function sendEagerFollowUp(
     // Resolve the session id at SEND time from the live board (not render time), so a re-dispatch
     // between mount and send still binds the guarded followUp to the current session. Contention
     // refusals are retried in place — the composer only gets the message back once they are exhausted.
-    request: () => enqueueThreadSend(slug, () => deliverFollowUp(target, slug, message, deliveryId, callbacks.freshProcess, callbacks.interrupt, callbacks.supersedes, { answers, hold: callbacks.hold }), target.base),
+    request: () => enqueueThreadSend(slug, () => deliverFollowUp(target, slug, message, deliveryId, callbacks.freshProcess, callbacks.interrupt, callbacks.supersedes, { answers, hold: callbacks.hold }, pendingEntry), target.base),
     success: () => { pendingSends.remove(deliveryId); callbacks.onSuccess?.() },
     failure: (error) => {
       // A reload aborting the request is not a failure: the entry stays for the next page to replay.
@@ -298,6 +328,7 @@ export function sendEagerFollowUp(
       removeQueuedMessage(queryClient, slug, shown, deliveryId)
       clearSteered(slug)
       callbacks.onRollback?.({ deliveryId, text: message, kept: isKeptDeliveryError(error) })
+      if (isPeerTakeoverCancelledError(error)) return
       // A transport rejection is not enough evidence to expose terminal-recovery machinery.
       // Restore the draft and leave the provider untouched.
       showToast(callbacks.failureToast?.(error.message) ?? `Steer failed — ${error.message.slice(0, 160)}`)

@@ -91,12 +91,19 @@ function validationMessage(error: z.ZodError): string {
 // ledger (server/src/delivery-ledger.ts, the write-ahead entry) before the failure, and still holds it
 // as a failed send the operator can retry or edit. The client then leaves the words where the server
 // keeps them instead of also pushing them back into the prompt box.
-function errorEnvelope(err: any): { error: string; retryable?: true; kept?: true } {
+//
+// `peerRunning` marks a follow-up refused because an agent is actively running on a synced peer
+// machine, so the client can prompt the human to interrupt it and take over locally.
+function errorEnvelope(err: any): { error: string; retryable?: true; kept?: true; peerRunning?: { peerName: string } } {
   const error = err?.message ?? "Internal server error"
+  const peerRunning = err?.peerRunning && typeof err.peerRunning.peerName === "string"
+    ? { peerName: err.peerRunning.peerName as string }
+    : undefined
   return {
     error,
     ...(err?.retryableDelivery === true ? { retryable: true as const } : {}),
     ...(err?.deliveryKept === true ? { kept: true as const } : {}),
+    ...(peerRunning ? { peerRunning } : {}),
   }
 }
 
