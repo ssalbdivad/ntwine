@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import type { Terminal } from "@xterm/xterm"
 import type { TermClientMsg } from "@ntwine/shared"
-import { queuedTerminalInputBytes, terminalCloseKind, terminalExitCode, terminalReconnectDelay } from "../lib/terminalConnection.ts"
+import { queuedTerminalInputBytes, terminalCloseKind, terminalExitCode, terminalKeyAction, terminalReconnectDelay } from "../lib/terminalConnection.ts"
 import { apiBase } from "../lib/base-path.ts"
 import { mountXterm } from "../lib/xtermSetup.ts"
 
@@ -147,7 +147,7 @@ export function TerminalPane({ id, exitedStatus, base, focusOnMount = true, read
 
     connect()
 
-    const dataSub = term.onData((d) => {
+    const sendInput = (d: string) => {
       if (readOnlyRef.current) return
       if (send({ t: "input", d })) return
       const nextBytes = queuedTerminalInputBytes(pendingInputBytes, d)
@@ -157,15 +157,21 @@ export function TerminalPane({ id, exitedStatus, base, focusOnMount = true, read
       }
       pendingInput.push(d)
       pendingInputBytes = nextBytes
-    })
+    }
+    const dataSub = term.onData(sendInput)
 
-    // Browser/app chords must not steal native TUI keys. Copy remains native only when xterm has a
-    // selection; paste uses the browser's paste event so bracketed/multiline paste reaches xterm.
+    // See terminalKeyAction (lib/terminalConnection.ts): native copy/paste when appropriate, and
+    // Meta+C without a selection sends ^C (SIGINT) so a Ctrl↔Cmd swap matches Windows Terminal.
     term.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown") return true
-      const key = event.key.toLowerCase()
-      if ((event.metaKey || (event.ctrlKey && event.shiftKey)) && key === "v") return false
-      if ((event.metaKey || event.ctrlKey) && key === "c" && term.hasSelection()) return false
+      const action = terminalKeyAction(event, term.hasSelection())
+      if (action === "native-browser") return false
+      if (action === "send-sigint") {
+        if (!readOnlyRef.current) {
+          event.preventDefault()
+          sendInput("\x03")
+        }
+        return false
+      }
       return true
     })
 
