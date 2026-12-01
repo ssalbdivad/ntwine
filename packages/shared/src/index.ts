@@ -6526,6 +6526,9 @@ export const FollowUpInput = z.object({
   // rather than standing beside it. A new deliveryId, never the old one: the old send's failure may be
   // ambiguous, and only the operator decides to risk a second copy.
   supersedes: z.string().min(1).max(200).optional(),
+  // Interrupt an actively running agent on the synced peer machine that currently owns this thread and
+  // take over execution locally. Set only after the human confirms the interrupt-and-take-over prompt.
+  forceTakeover: z.boolean().optional(),
 })
 export type FollowUpInput = z.infer<typeof FollowUpInput>
 

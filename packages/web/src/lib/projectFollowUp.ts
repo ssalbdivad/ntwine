@@ -1,6 +1,8 @@
 import type { QuestionAnswer } from "@ntwine/shared"
-import { projectApiBase, projectRpc } from "../api/rpc.ts"
+import { peerRunningErrorInfo, projectApiBase, projectRpc } from "../api/rpc.ts"
 import { DELIVERY_SEND_TIMEOUT_MS, trackPendingSend, withDeliveryRetry } from "./eagerComposerSubmission.ts"
+import { confirmPeerTakeover, hasPeerTakeoverHost } from "./peerTakeover.ts"
+import { pendingSends } from "./pendingSends.ts"
 import { clearSteeredIn, markSteeredIn } from "./steering.ts"
 
 export type ProjectFollowUpTarget = {
@@ -43,21 +45,44 @@ export function deliverProjectFollowUp(
     ...(answers ? { answers } : {}),
     at: Date.now(),
   }
+  const sendAttempt = (forceTakeover = false) =>
+    withDeliveryRetry(async () => {
+      const abort = new AbortController()
+      const timer = setTimeout(() => abort.abort(), DELIVERY_SEND_TIMEOUT_MS)
+      try {
+        await projectRpc(target.projectId).followUp(
+          {
+            slug: target.slug,
+            sessionId,
+            message,
+            deliveryId,
+            ...(answers ? { answers } : {}),
+            ...(forceTakeover ? { forceTakeover: true } : {}),
+          },
+          { signal: abort.signal },
+        )
+      } finally {
+        clearTimeout(timer)
+      }
+    }, () => markSteeredIn(target.projectId, target.slug))
+
   // The thread is working again the moment the message is sent, so its row in the project list says so
   // now rather than at the next poll (lib/steering.ts); a send that fails takes that back.
   markSteeredIn(target.projectId, target.slug)
-  const sent = trackPendingSend(pending, () => withDeliveryRetry(async () => {
-    const abort = new AbortController()
-    const timer = setTimeout(() => abort.abort(), DELIVERY_SEND_TIMEOUT_MS)
-    try {
-      await projectRpc(target.projectId).followUp(
-        { slug: target.slug, sessionId, message, deliveryId, ...(answers ? { answers } : {}) },
-        { signal: abort.signal },
-      )
-    } finally {
-      clearTimeout(timer)
-    }
-  }, () => markSteeredIn(target.projectId, target.slug)))
+  const sent = trackPendingSend(pending, () =>
+    sendAttempt(false).catch(async (error: unknown) => {
+      const running = peerRunningErrorInfo(error)
+      if (!running || !hasPeerTakeoverHost()) throw error
+      pendingSends.remove(deliveryId)
+      await confirmPeerTakeover({
+        peerName: running.peerName,
+        runTakeover: () => {
+          pendingSends.add(pending)
+          return sendAttempt(true)
+        },
+      })
+    }),
+  )
   sent.catch(() => clearSteeredIn(target.projectId, target.slug))
   return sent
 }
