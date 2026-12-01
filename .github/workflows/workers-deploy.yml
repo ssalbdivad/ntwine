@@ -93,7 +93,7 @@ jobs:
         with:
           node-version: "26.x"
 
-      # pnpm 10 runs install scripts only for the packages root package.json allows by name, so
+      # pnpm runs install scripts only for the packages pnpm-workspace.yaml allows in allowBuilds, so
       # nothing wrangler pulls in (workerd, sharp) runs code at install time. wrangler itself is an
       # exact devDependency of both Worker packages, held to the lockfile's integrity hashes.
       - name: Install workspace
