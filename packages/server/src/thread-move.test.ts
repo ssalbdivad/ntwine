@@ -515,3 +515,54 @@ describe("moving a Codex thread between two machines' data", () => {
     assert.equal(mac.db.db.prepare("SELECT 1 FROM codex_app_server_session WHERE project_id = ? AND thread_slug = 'codex-task'").get(mac.project.id), undefined)
   })
 })
+
+describe("moving a remote spinoff child into its parent's project", () => {
+  it("preserves the parent's remote spinoff row on import and excludes it when exporting the child", async () => {
+    const parentSid = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    const childSid = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    const mac = machine("spn-mac", "proj-spn-mac", "code/app")
+    const desktop = machine("spn-desktop", "proj-spn-desktop", "app")
+
+    mac.storage.upsertSession(row("handoff-parent", parentSid))
+    mac.storage.insertRemoteSpinoff({
+      id: "spn_remote_move_1",
+      parentSlug: "handoff-parent",
+      instructions: "Run task on desktop",
+      createdAtMs: Date.parse("2026-11-30T10:00:00.000Z"),
+      childSlug: "remote-child",
+      peerId: "peer-desktop",
+      peerName: "desktop",
+      remoteProject: "app",
+      remoteHandle: "remote-child",
+      waiting: true,
+    })
+
+    desktop.storage.upsertSession(row("remote-child", childSid))
+    const deskBucket = join(desktop.home, ".claude", "projects", desktop.bucket)
+    mkdirSync(deskBucket, { recursive: true })
+    writeFileSync(
+      join(deskBucket, `${childSid}.jsonl`),
+      `${JSON.stringify({ type: "user", cwd: desktop.project.workDir, message: { role: "user", content: "child" } })}\n`,
+    )
+
+    const moved = await move(desktop, mac, "remote-child", "move-spn-0001")
+    assert.equal("ok" in moved && moved.ok, true)
+
+    const spinoff = mac.storage.getSpinoff("spn_remote_move_1")
+    assert.ok(spinoff, "parent's remote spinoff row must not be deleted when its remote child moves in")
+    assert.equal(spinoff.parent_slug, "handoff-parent")
+    assert.equal(spinoff.peer_id, "peer-desktop")
+    assert.equal(spinoff.remote_waiting, 1)
+
+    const reExported = exportThread({
+      db: mac.db.db,
+      project: mac.project,
+      bucket: mac.bucket,
+      slug: "remote-child",
+      home: mac.home,
+      moveId: "move-spn-0002",
+      git: null,
+    })
+    assert.deepEqual(reExported.manifest.rows.thread_spinoff, [], "exporting the remote child must not carry the parent's remote spinoff row")
+  })
+})

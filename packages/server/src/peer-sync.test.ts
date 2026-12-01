@@ -733,4 +733,117 @@ describe("opt-in full peer thread sync", () => {
     assert.equal(steadyDesk.state, "synced")
     assert.equal(steadyDesk.transferredBytes, 0, "peer-initiated sync after convergence must transfer 0 bytes")
   })
+
+  it("preserves parent's remote spinoff row and watch when the remote child syncs back in the same project", async () => {
+    const parentSlug = "handoff-parent"
+    const parentSid = "aaaaaaaa-1111-4111-8111-111111111111"
+    const childSlug = "handoff-remote-child"
+    const childSid = "bbbbbbbb-2222-4222-8222-222222222222"
+    const spinoffId = "spn_remote_sync_01"
+    const createdAtMs = Date.parse("2026-11-30T11:00:00.000Z")
+
+    // 1. Mac owns the parent thread and records a remote spinoff dispatched to Desktop in the same project.
+    mac.repoCtx.storage.upsertSession({
+      slug: parentSlug,
+      session_id: parentSid,
+      thread_name: threadIdentityName(parentSlug),
+      spawned_at: "2026-11-30T10:50:00.000Z",
+      last_read_at: "2026-11-30T10:55:00.000Z",
+      unread: 0,
+      exited: 1,
+      archived: 0,
+      rested_at: "2026-11-30T10:55:00.000Z",
+      title_auto: 0,
+      title: "Handoff parent",
+      state: "open",
+      meta: null,
+      seen_at: "2026-11-30T10:55:00.000Z",
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend(parentSlug, "claude")
+    mac.repoCtx.storage.setClaudeRuntime(parentSlug, "broker")
+    const macBucket = join(mac.home, ".claude", "projects", cwdSlug(mac.repoDir))
+    mkdirSync(macBucket, { recursive: true })
+    writeFileSync(
+      join(macBucket, `${parentSid}.jsonl`),
+      `${JSON.stringify({ type: "user", cwd: mac.repoDir, timestamp: "2026-11-30T10:50:00.000Z", message: { role: "user", content: "Parent task" } })}\n`,
+    )
+    mac.repoCtx.storage.insertRemoteSpinoff({
+      id: spinoffId,
+      parentSlug,
+      instructions: "Run Linux build on desktop",
+      createdAtMs,
+      childSlug,
+      peerId: desktopId,
+      peerName: "desktop",
+      remoteProject: "ntwine-proj",
+      remoteHandle: childSlug,
+      waiting: true,
+    })
+
+    // 2. Desktop has the spawned remote child in the same project, with no thread_spinoff rows of its own.
+    desktop.repoCtx.storage.upsertSession({
+      slug: childSlug,
+      session_id: childSid,
+      thread_name: threadIdentityName(childSlug),
+      spawned_at: "2026-11-30T11:00:01.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 1,
+      archived: 0,
+      rested_at: "2026-11-30T11:00:05.000Z",
+      title_auto: 0,
+      title: "Remote child build",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    desktop.repoCtx.storage.setBackend(childSlug, "claude")
+    desktop.repoCtx.storage.setClaudeRuntime(childSlug, "broker")
+    const deskBucket = join(desktop.home, ".claude", "projects", cwdSlug(desktop.repoDir))
+    mkdirSync(deskBucket, { recursive: true })
+    writeFileSync(
+      join(deskBucket, `${childSid}.jsonl`),
+      `${JSON.stringify({ type: "user", cwd: desktop.repoDir, timestamp: "2026-11-30T11:00:01.000Z", message: { role: "user", content: "Remote child task" } })}\n`,
+    )
+
+    // 3. Peer sync pulls `handoff-remote-child` onto Mac and pushes `handoff-parent` onto Desktop.
+    const first = await mac.service.syncNow(desktopId)
+    assert.equal(first.state, "synced")
+    assert.ok(mac.repoCtx.storage.getSession(childSlug), "remote child synced onto Mac")
+
+    const macSpinoff = mac.repoCtx.storage.getSpinoff(spinoffId)
+    assert.ok(macSpinoff, "parent's remote spinoff row must survive when the remote child syncs back")
+    assert.equal(macSpinoff.parent_slug, parentSlug)
+    assert.equal(macSpinoff.child_slug, childSlug)
+    assert.equal(macSpinoff.peer_id, desktopId)
+    assert.equal(macSpinoff.remote_waiting, 1, "owner machine keeps remote_waiting armed")
+
+    const deskSpinoff = desktop.repoCtx.storage.getSpinoff(spinoffId)
+    assert.ok(deskSpinoff, "parent's remote spinoff row synced onto Desktop")
+    assert.equal(deskSpinoff.remote_waiting, 0, "replica never arms remote_waiting")
+
+    // 4. Subsequent syncs from both directions must converge to 0 bytes (remote child's rowHash must not
+    //    include the parent's remote spinoff row, and local remote_checked_at polling must not churn rowHash).
+    mac.repoCtx.storage.updateRemoteSpinoff(spinoffId, { remoteCheckedAt: createdAtMs + 30_000 })
+    const steadyMac = await mac.service.syncNow(desktopId)
+    assert.equal(steadyMac.state, "synced")
+    assert.equal(steadyMac.transferredBytes, 0, "Mac sync must converge to 0 bytes")
+    const steadyDesk = await desktop.service.syncNow(macId)
+    assert.equal(steadyDesk.state, "synced")
+    assert.equal(steadyDesk.transferredBytes, 0, "Desktop sync must converge to 0 bytes")
+
+    // 5. Reading the parent thread on Desktop triggers a metadata-only sync back to Mac; Mac must adopt the
+    //    newer read timestamp without disarming `remote_waiting` or dropping its remote spinoff row.
+    const readLater = "2026-11-30T11:05:00.000Z"
+    desktop.repoCtx.storage.db
+      .prepare("UPDATE session SET seen_at = ?, last_read_at = ? WHERE project_id = ? AND slug = ?")
+      .run(readLater, readLater, desktop.repoId, parentSlug)
+    const metaSync = await mac.service.syncNow(desktopId)
+    assert.equal(metaSync.state, "synced")
+    assert.equal(mac.repoCtx.storage.getSession(parentSlug)?.seen_at, readLater)
+    assert.equal(mac.repoCtx.storage.getSpinoff(spinoffId)?.remote_waiting, 1, "metadata sync from replica must not disarm remote_waiting")
+    assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
+  })
 })

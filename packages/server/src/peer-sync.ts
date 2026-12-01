@@ -409,6 +409,15 @@ function stripLocalSessionColumns(row: Record<string, unknown>): Record<string, 
   return out
 }
 
+function syncedTableWhere(table: string, slugColumns: readonly string[]): string {
+  if (table === "thread_spinoff") {
+    // A remote spinoff (`peer_id IS NOT NULL`) belongs solely to its parent thread on the machine that
+    // dispatched it — never to a synced copy of its remote child sharing the same project.
+    return "parent_slug = @slug OR (peer_id IS NULL AND child_slug = @slug)"
+  }
+  return slugColumns.map((column) => `${column} = @slug`).join(" OR ")
+}
+
 function syncableRowsOf(db: Database, projectId: string, slug: string): Record<string, Record<string, unknown>[]> {
   const out: Record<string, Record<string, unknown>[]> = {}
   for (const { table, slugColumns } of SYNCED_TABLES) {
@@ -416,7 +425,7 @@ function syncableRowsOf(db: Database, projectId: string, slug: string): Record<s
       out[table] = []
       continue
     }
-    const where = slugColumns.map((column) => `${column} = @slug`).join(" OR ")
+    const where = syncedTableWhere(table, slugColumns)
     const rows = db
       .prepare<Record<string, string>, Record<string, unknown>>(`SELECT * FROM ${table} WHERE project_id = @project AND (${where})`)
       .all({ project: projectId, slug })
@@ -426,8 +435,10 @@ function syncableRowsOf(db: Database, projectId: string, slug: string): Record<s
         if (table === "session") return stripLocalSessionColumns(rest)
         if (table === "thread_spinoff") {
           const next: Record<string, unknown> = rest.child_project_id === projectId ? { ...rest, child_project_id: null } : { ...rest }
-          // Remote waiting stays on the owner machine so only one machine polls a remote spinoff.
+          // Remote waiting and local poll timestamps stay on the owner machine so only one machine polls a
+          // remote spinoff and routine polls never churn `rowHash`.
           if (next.remote_waiting) next.remote_waiting = 0
+          if (next.remote_checked_at != null) next.remote_checked_at = null
           return next
         }
         return rest
@@ -500,7 +511,7 @@ function computeMetaUpdatedMs(
   )
   for (const table of ["thread_question", "thread_done", "thread_link", "thread_reaction", "subagent_steer", "retired_op", "thread_spinoff"]) {
     for (const row of rows[table] ?? []) {
-      for (const col of ["created_at", "updated_at", "answered_at", "settled_at", "retired_at", "at", "told_at"]) {
+      for (const col of ["created_at", "updated_at", "answered_at", "settled_at", "retired_at", "at", "told_at", "remote_settled_at"]) {
         const ms = parseIsoMs(row[col])
         if (ms > maxMs) maxMs = ms
       }
@@ -1476,6 +1487,7 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
     mergedUnread !== incomingSession.unread
 
   let tailCacheSeeded = false
+  let spinoffMergedAhead = false
   const writeRows = scope.db.transaction(() => {
     // Capture local-only session fields from existing row before replacing.
     const preservedLocal: Record<string, unknown> = {}
@@ -1486,11 +1498,35 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
         }
       }
     }
+    // Capture locally owned remote spinoffs before replacing so a peer's metadata sync never disarms
+    // `remote_waiting`, regresses poll state, or drops a newly dispatched handoff the peer has not seen yet.
+    const preservedRemoteSpinoffs = new Map<string, Record<string, unknown>>()
+    if (tableExists(scope.db, "thread_spinoff")) {
+      const existingSpinoffs = scope
+        .prepare<{ slug: string }, Record<string, unknown>>(
+          "SELECT * FROM thread_spinoff WHERE project_id = @project_id AND parent_slug = @slug AND peer_id IS NOT NULL",
+        )
+        .all({ slug })
+      for (const spinoff of existingSpinoffs) {
+        if (typeof spinoff.id === "string") preservedRemoteSpinoffs.set(spinoff.id, spinoff)
+      }
+    }
 
     for (const { table, slugColumns } of SYNCED_TABLES) {
       if (!tableExists(scope.db, table)) continue
-      const where = slugColumns.map((column) => `${column} = @slug`).join(" OR ")
+      const where = syncedTableWhere(table, slugColumns)
       scope.prepare(`DELETE FROM ${table} WHERE project_id = @project_id AND (${where})`).run({ slug })
+    }
+
+    const insertRow = (table: string, columns: ReadonlySet<string>, row: Record<string, unknown>) => {
+      const names = Object.keys(row).filter((name) => columns.has(name) && name !== "project_id")
+      const values: Record<string, unknown> = {}
+      names.forEach((name, i) => {
+        values[`v${i}`] = row[name] === undefined ? null : row[name]
+      })
+      scope
+        .prepare(`INSERT INTO ${table} (project_id, ${names.join(", ")}) VALUES (@project_id, ${names.map((_, i) => `@v${i}`).join(", ")})`)
+        .run(values)
     }
 
     for (const { table } of SYNCED_TABLES) {
@@ -1511,20 +1547,45 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
           }
         }
         if (table === "thread_spinoff") {
+          // A remote spinoff belongs solely to its parent thread, never to a synced copy of its remote child.
+          // Ignore any remote spinoff row carried under `child_slug` (e.g., exported by an older peer).
+          if (row.peer_id != null && row.parent_slug !== slug) continue
           row.child_project_id = null
-          if (row.remote_waiting) row.remote_waiting = 0
+          const prev = row.peer_id != null && typeof row.id === "string" ? preservedRemoteSpinoffs.get(row.id) : undefined
+          if (prev) {
+            preservedRemoteSpinoffs.delete(row.id as string)
+            const localSettled = prev.remote_settled_at != null
+            const incomingSettled = row.remote_settled_at != null
+            if ((localSettled && !incomingSettled) || (prev.remote_waiting === 1 && !incomingSettled)) {
+              row.remote_state = prev.remote_state
+              row.remote_waiting = prev.remote_waiting
+              row.remote_summary = prev.remote_summary
+              row.remote_settled_at = prev.remote_settled_at
+              row.remote_checked_at = prev.remote_checked_at
+              row.remote_error = prev.remote_error
+              if (prev.remote_handle != null) row.remote_handle = prev.remote_handle
+              for (const col of ["remote_state", "remote_summary", "remote_settled_at", "remote_error", "remote_handle"] as const) {
+                if ((row[col] ?? null) !== (source[col] ?? null)) spinoffMergedAhead = true
+              }
+            } else {
+              row.remote_waiting = 0
+              row.remote_checked_at = prev.remote_checked_at ?? null
+            }
+          } else {
+            if (row.remote_waiting) row.remote_waiting = 0
+            if ("remote_checked_at" in row) row.remote_checked_at = null
+          }
         }
         if (table === "thread_link" && row.kind === "file" && typeof row.target === "string") {
           row.target = mapPrefix(row.target, cwdMaps)
         }
-        const names = Object.keys(row).filter((name) => columns.has(name) && name !== "project_id")
-        const values: Record<string, unknown> = {}
-        names.forEach((name, i) => {
-          values[`v${i}`] = row[name] === undefined ? null : row[name]
-        })
-        scope
-          .prepare(`INSERT INTO ${table} (project_id, ${names.join(", ")}) VALUES (@project_id, ${names.map((_, i) => `@v${i}`).join(", ")})`)
-          .run(values)
+        insertRow(table, columns, row)
+      }
+      if (table === "thread_spinoff" && preservedRemoteSpinoffs.size > 0) {
+        for (const prev of preservedRemoteSpinoffs.values()) {
+          insertRow(table, columns, prev)
+        }
+        spinoffMergedAhead = true
       }
     }
 
@@ -1632,7 +1693,7 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
     lastSyncedAtMs: Date.now(),
   })
 
-  return { ok: true, slug, changedFiles, appendedFiles, tailCacheSeeded, ...(mergedAhead ? { mergedAhead: true } : {}) }
+  return { ok: true, slug, changedFiles, appendedFiles, tailCacheSeeded, ...(mergedAhead || spinoffMergedAhead ? { mergedAhead: true } : {}) }
 }
 
 /** Propagate remote deletions (tombstones) onto resting local copies. */

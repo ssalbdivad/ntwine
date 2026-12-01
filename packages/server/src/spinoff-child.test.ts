@@ -133,10 +133,30 @@ test("opening storage drops a spinoff edge whose child was already forgotten", (
     first.insertSpinoff({ id: "spn_00000000000000f4", parentSlug: "parent", instructions: "b", createdAtMs: REQUEST_AT })
     first.completeSpinoff("spn_00000000000000f4", "alive", REQUEST_AT + 1)
     first.insertSpinoff({ id: "spn_00000000000000f5", parentSlug: "parent", instructions: "c", createdAtMs: REQUEST_AT })
+    // A remote spinoff names a child on a paired machine that has no local session row: startup sweep must keep it.
+    first.insertRemoteSpinoff({
+      id: "spn_00000000000000f6",
+      parentSlug: "parent",
+      instructions: "run build on peer",
+      createdAtMs: REQUEST_AT,
+      childSlug: "remote-ghost",
+      peerId: "peer-mac",
+      peerName: "mac",
+      remoteProject: "p",
+      remoteHandle: "remote-ghost",
+      waiting: true,
+    })
     first.close()
     const reopened = createStorage(join(dir, "ui.db"), "p")
     try {
-      assert.deepEqual(reopened.spinoffsOf("parent").map((r) => [r.id, r.child_slug]), [["spn_00000000000000f4", "alive"], ["spn_00000000000000f5", null]])
+      assert.deepEqual(
+        reopened.spinoffsOf("parent").map((r) => [r.id, r.child_slug, r.peer_id ?? null, r.remote_waiting ?? 0]),
+        [
+          ["spn_00000000000000f4", "alive", null, 0],
+          ["spn_00000000000000f5", null, null, 0],
+          ["spn_00000000000000f6", "remote-ghost", "peer-mac", 1],
+        ],
+      )
     } finally {
       reopened.close()
     }

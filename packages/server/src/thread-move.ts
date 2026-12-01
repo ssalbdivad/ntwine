@@ -143,10 +143,19 @@ export interface ExportedThread {
 
 export class MoveRefusal extends Error {}
 
+function movedTableWhere(table: string, slugColumns: readonly string[]): string {
+  if (table === "thread_spinoff") {
+    // A remote spinoff (`peer_id IS NOT NULL`) belongs solely to its parent thread, never to a moved
+    // copy of its remote child sharing the same project.
+    return "parent_slug = @slug OR (peer_id IS NULL AND child_slug = @slug)"
+  }
+  return slugColumns.map((column) => `${column} = @slug`).join(" OR ")
+}
+
 function rowsOf(db: Database, projectId: string, slug: string): Record<string, Record<string, unknown>[]> {
   const out: Record<string, Record<string, unknown>[]> = {}
   for (const { table, slugColumns } of MOVED_TABLES) {
-    const where = slugColumns.map((column) => `${column} = @slug`).join(" OR ")
+    const where = movedTableWhere(table, slugColumns)
     const rows = db.prepare<Record<string, string>, Record<string, unknown>>(`SELECT * FROM ${table} WHERE project_id = @project AND (${where})`).all({ project: projectId, slug })
     out[table] = rows
       // A spinoff to ANOTHER project names a project the destination may not have; it would dangle.
@@ -804,7 +813,7 @@ export function importThread(target: ImportTarget, manifest: MoveManifest, files
   const hasCodexBindingTable = movable === "codex" && tableExists(scope.db, "codex_app_server_session")
   const insert = scope.db.transaction(() => {
     for (const { table, slugColumns } of MOVED_TABLES) {
-      const where = slugColumns.map((column) => `${column} = @slug`).join(" OR ")
+      const where = movedTableWhere(table, slugColumns)
       scope.prepare(`DELETE FROM ${table} WHERE project_id = @project_id AND (${where})`).run({ slug })
     }
     if (hasCodexBindingTable) {
@@ -833,8 +842,12 @@ export function importThread(target: ImportTarget, manifest: MoveManifest, files
           row.state = "cancelled"
           row.settled_at = now
         }
-        // Both ends of a moved spinoff are in this project.
-        if (table === "thread_spinoff") row.child_project_id = null
+        // Both ends of a moved spinoff are in this project; ignore any remote spinoff carried under child_slug.
+        if (table === "thread_spinoff") {
+          if (row.peer_id != null && row.parent_slug !== slug) continue
+          row.child_project_id = null
+          if (row.remote_waiting) row.remote_waiting = 0
+        }
         if (table === "thread_link" && row.kind === "file" && typeof row.target === "string") row.target = mapPrefix(row.target, cwdMaps)
         // Columns this machine's schema does not have (a newer origin) are dropped; columns it has that the
         // origin did not send take their defaults.

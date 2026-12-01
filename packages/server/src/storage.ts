@@ -2052,11 +2052,12 @@ export function ensureStorageSchema(db: Database): void {
   dropColumnIfPresent(db, "thread_question", "kept_at")
   // THE 2026-09-30 SPINOFF-CHILD SWEEP. Until then forgetting a thread left the spinoff edge naming it as
   // a CHILD (forgetOwnedRow now drops it), and that edge would be inherited by the next thread dispatched
-  // under the freed slug. Drop any such edge a forget already left behind: a stamped child with no
-  // session row. Only a forget ever deletes a session row, and the in-band stamp runs after the dispatch
-  // has written the child's, so nothing live matches. Idempotent — it matches nothing once swept.
+  // under the freed slug. Drop any such edge a forget already left behind: a stamped local child with no
+  // session row. Remote spinoffs (`peer_id IS NOT NULL`) name a child on a paired machine that may have no
+  // local session row (before peer sync or with sync off), so — matching `delChildSpinoffs` — skip them.
+  // Idempotent — it matches nothing once swept.
   db.exec(`
-    DELETE FROM thread_spinoff WHERE child_slug IS NOT NULL AND NOT EXISTS (
+    DELETE FROM thread_spinoff WHERE peer_id IS NULL AND child_slug IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM session WHERE session.project_id = coalesce(thread_spinoff.child_project_id, thread_spinoff.project_id)
         AND session.slug = thread_spinoff.child_slug
     )
