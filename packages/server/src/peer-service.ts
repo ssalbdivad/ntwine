@@ -1626,6 +1626,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     ws: LocalSyncWorkspace,
     slug: string,
     metadataOnly: boolean,
+    echoMerged = true,
   ): Promise<{ bytes: number; applied: boolean }> {
     const fetchAndApply = async (haveFiles: Record<string, SyncHaveFile>, metaOnly: boolean) => {
       const pulled = await exchange(
@@ -1646,10 +1647,10 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
       bytes += retry.bytes
       applied = retry.applied
     }
-    if ("ok" in applied && applied.mergedAhead) {
-      // Local monotonic read progress (seen_at/last_read_at/interacted_at/unread) was ahead of the peer's
+    if (echoMerged && "ok" in applied && applied.mergedAhead) {
+      // Local monotonic metadata (read progress or remote spinoff state) was ahead of the peer's
       // row; echo metadata back once so both sides converge to the same rowHash without looping.
-      const pushed = await pushSingleThread(record, ctx, ws, slug, true).catch(() => ({ bytes: 0, applied: false }))
+      const pushed = await pushSingleThread(record, ctx, ws, slug, true, false).catch(() => ({ bytes: 0, applied: false }))
       bytes += pushed.bytes
     }
     return { bytes, applied: "ok" in applied }
@@ -1661,6 +1662,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     ws: LocalSyncWorkspace,
     slug: string,
     metadataOnly: boolean,
+    echoMerged = true,
   ): Promise<{ bytes: number; applied: boolean }> {
     const projInfo = syncProjectInfoFor(ctx, ws)
     const row = ctx.storage.getSession(slug)
@@ -1688,7 +1690,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
         "sync-push",
         { identities: ws.identities, home: ws.home, slug },
         { blob: packed.blob, timeoutMs: 5 * 60_000, acts: true },
-      ) as { ok?: boolean; needFullFiles?: boolean; skipped?: boolean } | null
+      ) as { ok?: boolean; needFullFiles?: boolean; skipped?: boolean; mergedAhead?: boolean } | null
       return { bytes: packed.blob.length, resp }
     }
 
@@ -1706,11 +1708,20 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     }
 
     const first = await sendWithHave(haveFiles, metadataOnly)
-    if (first.resp?.needFullFiles) {
+    let bytes = first.bytes
+    let resp = first.resp
+    if (resp?.needFullFiles) {
       const retry = await sendWithHave({}, false)
-      return { bytes: first.bytes + retry.bytes, applied: retry.resp?.ok === true }
+      bytes += retry.bytes
+      resp = retry.resp
     }
-    return { bytes: first.bytes, applied: first.resp?.ok === true }
+    if (echoMerged && resp?.ok && resp.mergedAhead) {
+      // The peer preserved ahead monotonic metadata (read progress or remote spinoff state); pull its
+      // merged metadata back once so both sides converge to the same rowHash without looping.
+      const pulled = await pullSingleThread(record, ctx, ws, slug, true, false).catch(() => ({ bytes: 0, applied: false }))
+      bytes += pulled.bytes
+    }
+    return { bytes, applied: resp?.ok === true }
   }
 
   async function runSyncCycle(peerId: string): Promise<PeerSyncStatus> {

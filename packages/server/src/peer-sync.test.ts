@@ -845,5 +845,34 @@ describe("opt-in full peer thread sync", () => {
     assert.equal(mac.repoCtx.storage.getSession(parentSlug)?.seen_at, readLater)
     assert.equal(mac.repoCtx.storage.getSpinoff(spinoffId)?.remote_waiting, 1, "metadata sync from replica must not disarm remote_waiting")
     assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
+
+    // 6. Reverse push direction: Mac dispatches a second remote spinoff while Desktop records a newer
+    //    read timestamp, then Desktop initiates sync and pushes metadata to Mac. Mac preserves the new
+    //    spinoff (`mergedAhead`), Desktop pulls the merged metadata back in the same cycle, and both
+    //    sides immediately converge to 0 bytes.
+    const secondSpinoffId = "spn_remote_sync_02"
+    mac.repoCtx.storage.insertRemoteSpinoff({
+      id: secondSpinoffId,
+      parentSlug,
+      instructions: "Second handoff on desktop",
+      createdAtMs: Date.parse("2026-11-30T11:06:00.000Z"),
+      childSlug: "handoff-remote-child-2",
+      peerId: desktopId,
+      peerName: "desktop",
+      remoteProject: "ntwine-proj",
+      remoteHandle: "handoff-remote-child-2",
+      waiting: true,
+    })
+    const readEvenLater = "2026-11-30T11:07:00.000Z"
+    desktop.repoCtx.storage.db
+      .prepare("UPDATE session SET seen_at = ?, last_read_at = ? WHERE project_id = ? AND slug = ?")
+      .run(readEvenLater, readEvenLater, desktop.repoId, parentSlug)
+    const deskPushSync = await desktop.service.syncNow(macId)
+    assert.equal(deskPushSync.state, "synced")
+    assert.equal(mac.repoCtx.storage.getSession(parentSlug)?.seen_at, readEvenLater)
+    assert.equal(mac.repoCtx.storage.getSpinoff(secondSpinoffId)?.remote_waiting, 1, "push from replica must preserve newly dispatched remote spinoff")
+    assert.ok(desktop.repoCtx.storage.getSpinoff(secondSpinoffId), "pushing replica must receive merged remote spinoff back in the same cycle")
+    assert.equal((await desktop.service.syncNow(macId)).transferredBytes, 0, "follow-up desktop sync must converge to 0 bytes")
+    assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0, "follow-up mac sync must converge to 0 bytes")
   })
 })
