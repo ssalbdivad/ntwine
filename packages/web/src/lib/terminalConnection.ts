@@ -25,3 +25,28 @@ export function queuedTerminalInputBytes(currentBytes: number, input: string): n
   const next = currentBytes + new TextEncoder().encode(input).byteLength
   return next <= TERMINAL_PENDING_INPUT_MAX_BYTES ? next : null
 }
+
+export type TerminalKeyDecision = "pass-to-xterm" | "native-browser" | "send-sigint"
+
+export type TerminalKeyInput = {
+  type: string
+  key: string
+  metaKey: boolean
+  ctrlKey: boolean
+  altKey: boolean
+  shiftKey: boolean
+}
+
+// Browser/app chords must not steal native TUI keys. Copy remains native only when xterm has a
+// selection; paste uses the browser's paste event so bracketed/multiline paste reaches xterm.
+// On macOS with a Ctrl↔Cmd swap, physical Ctrl+C arrives as Meta+C: with a selection it copies,
+// without one xterm ignores Meta+C and Electron's Edit menu claims it, so emit ^C (SIGINT) directly
+// to match Windows Terminal's selection-aware Ctrl+C.
+export function terminalKeyAction(event: TerminalKeyInput, hasSelection: boolean): TerminalKeyDecision {
+  if (event.type !== "keydown") return "pass-to-xterm"
+  const key = event.key.toLowerCase()
+  if ((event.metaKey || (event.ctrlKey && event.shiftKey)) && key === "v") return "native-browser"
+  if ((event.metaKey || event.ctrlKey) && key === "c" && hasSelection) return "native-browser"
+  if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && key === "c") return "send-sigint"
+  return "pass-to-xterm"
+}
