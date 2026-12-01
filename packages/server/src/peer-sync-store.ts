@@ -46,6 +46,8 @@ export type ThreadSyncRecord = {
   syncedFromWorkDir: string | null
   pathNotePending: boolean
   partialActive: boolean
+  /** True while the owning peer reports this thread as actively running (mid-turn / live work). */
+  remoteActive: boolean
   lastSyncedAtMs: number
 }
 
@@ -93,6 +95,7 @@ export type UpsertThreadSyncInput = {
   syncedFromWorkDir?: string | null
   pathNotePending?: boolean
   partialActive?: boolean
+  remoteActive?: boolean
   lastSyncedAtMs?: number
 }
 
@@ -105,6 +108,14 @@ export type PeerSyncStore = {
   deleteThreadFiles(projectKey: string, slug: string): void
   getThreadSync(projectKey: string, slug: string): ThreadSyncRecord | undefined
   upsertThreadSync(input: UpsertThreadSyncInput): void
+  /** O(1) in-memory check: true when a paired peer currently owns and is actively running this thread. */
+  isRemoteActive(slug: string, sessionId: string): boolean
+  /** Update the persisted + in-memory `remote_active` bit for one row; returns true iff it changed. */
+  setRemoteActive(projectKey: string, slug: string, active: boolean): boolean
+  /** All rows in one project currently marked active on `ownerPeerId`, for reconciling deletions. */
+  listRemoteActiveForProject(projectKey: string, ownerPeerId: string): ThreadSyncRecord[]
+  /** Clear `remote_active` for every thread owned by `peerId` (e.g. on unpair or sync disable). */
+  clearRemoteActiveForPeer(peerId: string): number
   markPathNoteDelivered(projectKey: string, slug: string): void
   deleteThreadSync(projectKey: string, slug: string): void
   close(): void
@@ -135,6 +146,7 @@ type ThreadSyncRow = {
   synced_from_work_dir: string | null
   path_note_pending: number
   partial_active: number
+  remote_active: number
   last_synced_at_ms: number
 }
 
@@ -199,6 +211,7 @@ function toThreadSync(row: ThreadSyncRow): ThreadSyncRecord {
     syncedFromWorkDir: row.synced_from_work_dir,
     pathNotePending: row.path_note_pending === 1,
     partialActive: row.partial_active === 1,
+    remoteActive: row.remote_active === 1,
     lastSyncedAtMs: row.last_synced_at_ms,
   }
 }
@@ -240,6 +253,7 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       synced_from_work_dir  TEXT,
       path_note_pending     INTEGER NOT NULL DEFAULT 0,
       partial_active        INTEGER NOT NULL DEFAULT 0,
+      remote_active         INTEGER NOT NULL DEFAULT 0,
       last_synced_at_ms     INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (project_key, slug)
     );
@@ -249,6 +263,9 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
   )
   if (!threadCols.has("partial_active")) {
     db.exec("ALTER TABLE thread_sync ADD COLUMN partial_active INTEGER NOT NULL DEFAULT 0")
+  }
+  if (!threadCols.has("remote_active")) {
+    db.exec("ALTER TABLE thread_sync ADD COLUMN remote_active INTEGER NOT NULL DEFAULT 0")
   }
 
   const selFile = db.prepare<[string, string, string, string], FileCacheRow>(
@@ -277,13 +294,19 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
   const selThread = db.prepare<[string, string], ThreadSyncRow>(
     "SELECT * FROM thread_sync WHERE project_key = ? AND slug = ?",
   )
+  const listRemoteActiveAll = db.prepare<[], ThreadSyncRow>(
+    "SELECT * FROM thread_sync WHERE remote_active = 1",
+  )
+  const listRemoteActiveByProjectOwner = db.prepare<[string, string], ThreadSyncRow>(
+    "SELECT * FROM thread_sync WHERE project_key = ? AND owner_peer_id = ? AND remote_active = 1",
+  )
   const upsertThread = db.prepare(`
     INSERT INTO thread_sync (
       project_key, slug, session_id,
       owner_peer_id, owner_peer_name, owner_epoch,
       synced_from_peer_id, synced_from_peer_name, synced_from_home, synced_from_work_dir,
-      path_note_pending, partial_active, last_synced_at_ms
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      path_note_pending, partial_active, remote_active, last_synced_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_key, slug) DO UPDATE SET
       session_id = excluded.session_id,
       owner_peer_id = excluded.owner_peer_id,
@@ -295,12 +318,51 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
       synced_from_work_dir = excluded.synced_from_work_dir,
       path_note_pending = excluded.path_note_pending,
       partial_active = excluded.partial_active,
+      remote_active = excluded.remote_active,
       last_synced_at_ms = excluded.last_synced_at_ms
   `)
+  const setRemoteActiveStmt = db.prepare(
+    "UPDATE thread_sync SET remote_active = ? WHERE project_key = ? AND slug = ?",
+  )
+  const clearRemoteActivePeerStmt = db.prepare(
+    "UPDATE thread_sync SET remote_active = 0 WHERE owner_peer_id = ? AND remote_active = 1",
+  )
   const clearPathNote = db.prepare(
     "UPDATE thread_sync SET path_note_pending = 0 WHERE project_key = ? AND slug = ?",
   )
   const delThread = db.prepare("DELETE FROM thread_sync WHERE project_key = ? AND slug = ?")
+
+  // In-memory index of remote-active rows so board.ts can check liveness per row in O(1) without
+  // hitting SQLite or shelling out to git on every 1s overlay tick.
+  type ActiveEntry = { projectKey: string; slug: string; sessionId: string; ownerPeerId: string }
+  const remoteActiveByRow = new Map<string, ActiveEntry>()
+  const remoteActiveCounts = new Map<string, number>()
+  const rowKey = (projectKey: string, slug: string) => `${projectKey}\u0000${slug}`
+  const sessionKey = (slug: string, sessionId: string) => `${slug}\u0000${sessionId}`
+  const trackRemoteActive = (projectKey: string, slug: string, next: ActiveEntry | undefined) => {
+    const key = rowKey(projectKey, slug)
+    const prev = remoteActiveByRow.get(key)
+    if (prev) {
+      const sk = sessionKey(prev.slug, prev.sessionId)
+      const count = (remoteActiveCounts.get(sk) ?? 0) - 1
+      if (count <= 0) remoteActiveCounts.delete(sk)
+      else remoteActiveCounts.set(sk, count)
+      remoteActiveByRow.delete(key)
+    }
+    if (next) {
+      remoteActiveByRow.set(key, next)
+      const sk = sessionKey(next.slug, next.sessionId)
+      remoteActiveCounts.set(sk, (remoteActiveCounts.get(sk) ?? 0) + 1)
+    }
+  }
+  for (const row of listRemoteActiveAll.all()) {
+    trackRemoteActive(row.project_key, row.slug, {
+      projectKey: row.project_key,
+      slug: row.slug,
+      sessionId: row.session_id,
+      ownerPeerId: row.owner_peer_id,
+    })
+  }
 
   return {
     hashLocalFile: (input) => {
@@ -403,6 +465,7 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
     },
 
     upsertThreadSync: (input) => {
+      const remoteActive = input.remoteActive === true
       upsertThread.run(
         input.projectKey,
         input.slug,
@@ -416,8 +479,47 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
         input.syncedFromWorkDir ?? null,
         input.pathNotePending ? 1 : 0,
         input.partialActive ? 1 : 0,
+        remoteActive ? 1 : 0,
         input.lastSyncedAtMs ?? Date.now(),
       )
+      trackRemoteActive(
+        input.projectKey,
+        input.slug,
+        remoteActive
+          ? { projectKey: input.projectKey, slug: input.slug, sessionId: input.sessionId, ownerPeerId: input.ownerPeerId }
+          : undefined,
+      )
+    },
+
+    isRemoteActive: (slug, sessionId) => (remoteActiveCounts.get(sessionKey(slug, sessionId)) ?? 0) > 0,
+
+    setRemoteActive: (projectKey, slug, active) => {
+      const row = selThread.get(projectKey, slug)
+      if (!row || (row.remote_active === 1) === active) return false
+      setRemoteActiveStmt.run(active ? 1 : 0, projectKey, slug)
+      trackRemoteActive(
+        projectKey,
+        slug,
+        active
+          ? { projectKey, slug, sessionId: row.session_id, ownerPeerId: row.owner_peer_id }
+          : undefined,
+      )
+      return true
+    },
+
+    listRemoteActiveForProject: (projectKey, ownerPeerId) =>
+      listRemoteActiveByProjectOwner.all(projectKey, ownerPeerId).map(toThreadSync),
+
+    clearRemoteActiveForPeer: (peerId) => {
+      const res = clearRemoteActivePeerStmt.run(peerId)
+      const toClear: ActiveEntry[] = []
+      for (const entry of remoteActiveByRow.values()) {
+        if (entry.ownerPeerId === peerId) toClear.push(entry)
+      }
+      for (const entry of toClear) {
+        trackRemoteActive(entry.projectKey, entry.slug, undefined)
+      }
+      return Number(res.changes)
     },
 
     markPathNoteDelivered: (projectKey, slug) => {
@@ -427,6 +529,7 @@ export function openPeerSyncStore(dbPath: string): PeerSyncStore {
     deleteThreadSync: (projectKey, slug) => {
       delThread.run(projectKey, slug)
       delThreadFilesStmt.run(projectKey, slug)
+      trackRemoteActive(projectKey, slug, undefined)
     },
 
     close: () => {

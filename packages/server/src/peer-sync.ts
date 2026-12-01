@@ -1678,6 +1678,12 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
   const nextPartialActive = manifest.metadataOnly
     ? (matchedPrevSync ? matchedPrevSync.partialActive : false)
     : manifest.partialActive === true
+  const nextRemoteActive =
+    manifest.thread.ownerId === selfId
+      ? false
+      : manifest.from.peerId === manifest.thread.ownerId
+        ? manifest.thread.active === true
+        : manifest.thread.active === true || (matchedPrevSync?.remoteActive ?? false)
 
   syncStore.upsertThreadSync({
     projectKey: project.key,
@@ -1692,6 +1698,7 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
     syncedFromWorkDir: remoteRan ? manifest.project.workDir : (matchedPrevSync?.syncedFromWorkDir ?? manifest.project.workDir),
     pathNotePending,
     partialActive: nextPartialActive,
+    remoteActive: nextRemoteActive,
     lastSyncedAtMs: Date.now(),
   })
 

@@ -6,13 +6,17 @@ import { join } from "node:path"
 import { after, describe, it } from "node:test"
 import { moveLogOf, threadIdentityName } from "@ntwine/shared"
 import type { RequestOrigin } from "./audit.ts"
+import { createBoard } from "./board.ts"
+import { Bus } from "./bus.ts"
 import type { AppContext } from "./context.ts"
 import { HOME_WORKSPACE_ID } from "./home-workspace.ts"
 import { openNtwineDatabase } from "./ntwine-db.ts"
 import { createPeerService, PeerRunningError, type PeerService } from "./peer-service.ts"
+import { openPeerSyncStore } from "./peer-sync-store.ts"
 import { cwdSlug } from "./project.ts"
 import Database from "./sqlite.ts"
 import { createStorage } from "./storage.ts"
+import type { SessionTelemetry, Tailer } from "./tailer.ts"
 import { createTailStateCache, encodeTailState, fenceMatches, measureFence, type TailStateCache } from "./tail-cache.ts"
 import { movedStamp, stripMovedNote, untoldMoveNote } from "./thread-move.ts"
 
@@ -1014,10 +1018,13 @@ describe("opt-in full peer thread sync", () => {
     // Hand ownership back to Desktop.
     await desktop.service.claimForRun(desktop.repoCtx, deskRow)
 
-    // 3. Waiting on human permission prompt (daemon alive, turn paused for human): Mac takes over immediately.
+    // 3. Waiting on human permission prompt (daemon alive, turn paused for human): Mac takes over immediately
+    //    and releases the ACP session directly without waiting on interruptTurn.
     desktop.activeSlugs.add(slug)
     desktop.telemetryOverrides.set(slug, { turn: "in-flight", permPrompt: true })
+    const interruptsBeforeWaiting = desktop.interruptedSlugs.length
     await mac.service.claimForRun(mac.repoCtx, macRow)
+    assert.equal(desktop.interruptedSlugs.length, interruptsBeforeWaiting, "waiting-on-permission ACP takeover must skip interruptTurn and release directly")
     assert.equal(desktop.activeSlugs.has(slug), false, "parked daemon waiting on approval should be released on takeover")
     desktop.telemetryOverrides.delete(slug)
 
@@ -1084,12 +1091,24 @@ describe("opt-in full peer thread sync", () => {
     desktop.telemetryOverrides.delete(claudeSlug)
     await desktop.service.claimForRun(desktop.repoCtx, deskClaudeRow)
 
-    // Live Claude daemon with direct sub-agent running (even alongside pendingQuestion): requires forceTakeover.
+    // Live Claude daemon with only a stale sub-agent (no active agent running): takes over immediately.
     desktop.warmDaemons.add(claudeSlug)
     desktop.telemetryOverrides.set(claudeSlug, {
       turn: "idle",
-      pendingQuestion: true,
-      subAgents: [{ id: "child-1", state: "running" }],
+      subAgents: [{ id: "child-stale", state: "stale" }],
+    })
+    await mac.service.claimForRun(mac.repoCtx, macClaudeRow)
+    assert.equal(desktop.warmDaemons.has(claudeSlug), false, "stale sub-agent must not block immediate takeover")
+    desktop.telemetryOverrides.delete(claudeSlug)
+    await desktop.service.claimForRun(desktop.repoCtx, deskClaudeRow)
+
+    // Live Claude daemon paused on a permission prompt while a direct sub-agent is actively running:
+    // restingBlock short-circuits on `turn !== "idle"`, so telemetry must still detect the running child.
+    desktop.warmDaemons.add(claudeSlug)
+    desktop.telemetryOverrides.set(claudeSlug, {
+      turn: "in-flight",
+      permPrompt: true,
+      subAgents: [{ id: "child-live", state: "running" }],
     })
     await assert.rejects(
       mac.service.claimForRun(mac.repoCtx, macClaudeRow),
@@ -1098,6 +1117,105 @@ describe("opt-in full peer thread sync", () => {
     await mac.service.claimForRun(mac.repoCtx, macClaudeRow, { forceTakeover: true })
     assert.equal(desktop.warmDaemons.has(claudeSlug), false, "forceTakeover must release live Claude broker daemon")
     desktop.telemetryOverrides.delete(claudeSlug)
+
+    // Subsequent sync after takeover must converge cleanly (ownerEpoch never regresses behind peer).
+    assert.equal((await mac.service.syncNow(desktopId)).state, "synced")
+    assert.equal((await mac.service.syncNow(desktopId)).transferredBytes, 0)
+  })
+
+  it("tracks remoteActive across mid-turn sync, restart, silent peer crash, and sync disable so board.ts never falsely stalls", async () => {
+    const sid = "a1b2c3d4-1234-4567-89ab-cdef01234567"
+    const agyId = "b2c3d4e5-2345-4678-9abc-def012345678"
+    const slug = "remote-active-board-stall"
+
+    mac.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-12-01T09:50:53.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 0,
+      archived: 0,
+      rested_at: null,
+      title_auto: 0,
+      title: "Remote access",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend(slug, "acp")
+    mac.repoCtx.storage.setAcpAgent(slug, "antigravity")
+    mac.repoCtx.storage.setAgentSession(slug, agyId)
+
+    const macAcpPath = join(mac.repoStateDir, "acp", `${sid}.jsonl`)
+    mkdirSync(join(macAcpPath, ".."), { recursive: true })
+    writeFileSync(
+      macAcpPath,
+      `${JSON.stringify({ kind: "acp-session", at: "2026-12-01T09:50:53.000Z", acpSessionId: agyId, cwd: mac.repoDir })}\n` +
+        `${JSON.stringify({ kind: "turn-start", at: "2026-12-01T09:50:53.000Z" })}\n`,
+    )
+
+    // Wire a real Desktop board with no local ACP daemon alive, reading live peer remote-active state.
+    const inFlightTele: SessionTelemetry = {
+      primed: true,
+      turn: "in-flight",
+      permPrompt: false,
+      pendingQuestion: false,
+      subAgents: [],
+      bgShells: [],
+      lastActivityAt: "2026-12-01T09:51:07.000Z",
+    }
+    const deskTailer = {
+      get: (s: string) => (s === slug ? inFlightTele : undefined),
+      foreignIds: () => [],
+      subAgent: () => undefined,
+      forget: () => {},
+      start: () => {},
+      stop: () => {},
+      tick: () => {},
+    } satisfies Tailer
+    const deskBoard = createBoard(desktop.repoCtx.project, desktop.repoCtx.storage, new Bus(), deskTailer, "desk-rem", {
+      acpDaemonAlive: () => false,
+      remoteThreadActive: (s, id) => desktop.service.isRemoteThreadActive(s, id),
+    })
+
+    // 1. Thread is actively running on Mac: syncing to Desktop marks it remoteActive and keeps board `running`.
+    mac.activeSlugs.add(slug)
+    assert.equal((await mac.service.syncNow(desktopId)).state, "synced")
+    assert.equal(desktop.service.isRemoteThreadActive(slug, sid), true)
+    const activeView = deskBoard.refresh().threads.find((t) => t.id === slug)!
+    assert.equal(activeView.runtime, "running", "active remote thread must not show as exited on Desktop")
+    assert.equal(activeView.crashed, false, "active remote thread must not show as Stalled on Desktop")
+    assert.equal(activeView.needsYou, false)
+
+    // 2. Persisted in peer-sync.db: reopening the store (server restart) still reports remoteActive immediately.
+    const reopened = openPeerSyncStore(join(desktop.home, "state", "peer-sync.db"))
+    try {
+      assert.equal(reopened.isRemoteActive(slug, sid), true, "remote_active survives restart in peer-sync.db")
+    } finally {
+      reopened.close()
+    }
+
+    // 3. Mac's daemon dies silently mid-turn (no transcript bytes written, identical rowHash/filesDigest):
+    //    catalog reconciliation on Desktop clears remoteActive so the real crash surfaces as Stalled.
+    mac.activeSlugs.delete(slug)
+    assert.equal((await desktop.service.syncNow(macId)).state, "synced")
+    assert.equal(desktop.service.isRemoteThreadActive(slug, sid), false)
+    const stalledView = deskBoard.refresh().threads.find((t) => t.id === slug)!
+    assert.equal(stalledView.runtime, "exited", "silently dead remote daemon must surface as exited")
+    assert.equal(stalledView.crashed, true, "silently dead remote daemon must surface as Stalled")
+    assert.equal(stalledView.needsYou, true)
+
+    // 4. Disabling sync for Mac clears remoteActive immediately.
+    mac.activeSlugs.add(slug)
+    assert.equal((await desktop.service.syncNow(macId)).state, "synced")
+    assert.equal(desktop.service.isRemoteThreadActive(slug, sid), true)
+    desktop.service.setSync(macId, false)
+    assert.equal(desktop.service.isRemoteThreadActive(slug, sid), false)
+    desktop.service.setSync(macId, true)
+    mac.activeSlugs.delete(slug)
   })
 
   it("hands control of an already-synced thread via Move, syncs latest delta & WIP, queues arrival turn, and stays synced", async () => {

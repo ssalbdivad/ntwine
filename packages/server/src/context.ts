@@ -1236,6 +1236,7 @@ function createContextUnchecked(opts: ContextOptions, resources: PartialContextR
     // default "alive" so a bridge-less server never falsely crash-cards a row.
     claudeBrokerDaemonAlive: claudeBroker ? (sessionId) => claudeBroker.isDaemonAlive(sessionId) : undefined,
     acpDaemonAlive: (sessionId) => acpBridge.isDaemonAlive(sessionId),
+    remoteThreadActive: opts.peers ? (slug, sessionId) => opts.peers!.isRemoteThreadActive(slug, sessionId) : undefined,
     claudeModels: peekClaudeModels,
   })
   resources.board = board

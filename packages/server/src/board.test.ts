@@ -1506,6 +1506,74 @@ test("an ACP thread whose daemon died mid-turn cards as stalled instead of spinn
   rmSync(dir, { recursive: true, force: true })
 })
 
+test("remoteThreadActive: a synced thread actively running on a peer stays running instead of stalling on absent local daemons", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ntwine-board-remote-active-"))
+  const project: Project = { dir, id: "project-rem", name: "fixture", label: "fixture", stateDir: dir, cwdSlug: "fixture" }
+  const storage = createStorage(join(dir, "ui.db"), "p")
+  const ownedSince = "2026-07-09T10:00:00.000Z"
+  const pastGrace = Date.parse(ownedSince) + 120_000
+
+  storage.upsertSession(row({ slug: "remote-acp", session_id: "sess-rem-acp", thread_name: "ntwine-remote-acp" }))
+  storage.setBackend("remote-acp", "acp")
+  storage.upsertSession(row({ slug: "remote-claude", session_id: "sess-rem-claude", thread_name: "ntwine-remote-claude" }))
+  storage.setBackend("remote-claude", "claude")
+  storage.setClaudeRuntime("remote-claude", "broker")
+  storage.upsertSession(row({ slug: "remote-codex", session_id: "sess-rem-codex", thread_name: "ntwine-remote-codex" }))
+  storage.setBackend("remote-codex", "codex")
+  storage.setCodexRuntime("remote-codex", "app-server")
+  storage.upsertSession(row({ slug: "remote-subs", session_id: "sess-rem-subs", thread_name: "ntwine-remote-subs" }))
+  storage.setBackend("remote-subs", "acp")
+
+  const readings: Record<string, SessionTelemetry> = {
+    "remote-acp": tele({ turn: "in-flight" }),
+    "remote-claude": tele({ turn: "in-flight" }),
+    "remote-codex": tele({ turn: "in-flight", lastActivityAt: "2026-07-09T09:59:00.000Z" }),
+    "remote-subs": tele({ turn: "idle", subAgents: [{ label: "Sub-agent", startedAt: T0, state: "running", id: "agy-subagent:r1" }] }),
+  }
+  const tailer = {
+    get: (slug: string) => readings[slug],
+    foreignIds: () => [], subAgent: () => undefined, forget: () => {},
+    start: () => {}, stop: () => {}, tick: () => {},
+  } satisfies Tailer
+
+  const localDead = {
+    now: () => pastGrace,
+    acpDaemonAlive: () => false,
+    claudeBrokerDaemonAlive: () => false,
+    codexTurnLiveness: () => ({ bridgeTurn: false, ownedSince }),
+  }
+
+  // While the owning peer reports these threads active, local daemon absence must not stall them.
+  const whileRemoteActive = createBoard(project, storage, new Bus(), tailer, "rem-active", {
+    ...localDead,
+    remoteThreadActive: () => true,
+  })
+  const activeBySlug = new Map(whileRemoteActive.refresh().threads.map((t) => [t.id, t] as const))
+  for (const slug of ["remote-acp", "remote-claude", "remote-codex"]) {
+    assert.equal(activeBySlug.get(slug)!.runtime, "running", `${slug} stays running while active on peer`)
+    assert.equal(activeBySlug.get(slug)!.crashed, false, `${slug} is not marked crashed`)
+    assert.equal(activeBySlug.get(slug)!.needsYou, false, `${slug} does not enter Ready`)
+  }
+  assert.equal(activeBySlug.get("remote-subs")!.runtime, "turn-idle", "rested thread with live remote sub-agent stays idle")
+  assert.equal(activeBySlug.get("remote-subs")!.crashed, false)
+  assert.equal(activeBySlug.get("remote-subs")!.subAgents[0]!.state, "running", "remote sub-agent is not orphaned")
+
+  // Once the peer stops reporting them active, local stall detection surfaces the crash honestly.
+  const afterRemoteStopped = createBoard(project, storage, new Bus(), tailer, "rem-stopped", {
+    ...localDead,
+    remoteThreadActive: () => false,
+  })
+  const stoppedBySlug = new Map(afterRemoteStopped.refresh().threads.map((t) => [t.id, t] as const))
+  for (const slug of ["remote-acp", "remote-claude", "remote-codex", "remote-subs"]) {
+    assert.equal(stoppedBySlug.get(slug)!.runtime, "exited", `${slug} degrades to exited once peer is no longer active`)
+    assert.equal(stoppedBySlug.get(slug)!.crashed, true, `${slug} surfaces as stalled`)
+    assert.equal(stoppedBySlug.get(slug)!.needsYou, true, `${slug} enters Ready`)
+  }
+
+  storage.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
 // ---- codex app-server stall detection (four threads spun on `running` for hours, 2026-07-22) ----
 
 test("appServerTurnStalled: only a turn nobody is driving, and only once the read-skew grace has passed", () => {

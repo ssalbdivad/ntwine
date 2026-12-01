@@ -688,7 +688,10 @@ export async function startServer(opts: StartOptions = {}): Promise<StartedServe
         workspaces: () => listWorkspaces(),
         openProject,
         onPeersChanged: () => {
-          for (const open of tenants.active()) open.ctx.bus.publish({ type: "peers-changed" })
+          for (const open of tenants.active()) {
+            open.ctx.bus.publish({ type: "peers-changed" })
+            open.ctx.board.refresh()
+          }
         },
       })
     } catch (error) {
