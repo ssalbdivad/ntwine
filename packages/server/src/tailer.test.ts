@@ -3021,6 +3021,9 @@ test("tailer: incremental read handles a trailing partial line across ticks", ()
 
 test("parseSignalFence: a done fence captures the trimmed body, no hints", () => {
   assert.deepEqual(parseSignalFence("intro line\n\n```done\nShipped and merged.\n```"), { kind: "done", body: "Shipped and merged.", hints: [] })
+  assert.deepEqual(parseSignalFence("intro line\n\n```done\n```"), { kind: "done", body: "", hints: [] })
+  assert.deepEqual(parseSignalFence("intro line\r\n\r\n```done\r\n```"), { kind: "done", body: "", hints: [] })
+  assert.equal(parseSignalFence("```done\n```\n\nprose after\n```"), undefined)
 })
 
 test("parseSignalFence: END-ANCHORED — a fence with prose after it is quoted/explanatory, never an excusal", () => {

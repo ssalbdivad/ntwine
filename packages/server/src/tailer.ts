@@ -1414,7 +1414,7 @@ export function hasQuestionBlock(text: string | undefined): boolean {
 // CRLF-tolerant (normalized before matching).
 // ONE implementation so the grammar lives in a single place (mirrors QUESTION_BLOCK_RE's spirit). The
 // ```question fence keeps its own separate machinery (hasQuestionBlock) — it is NOT a signal fence.
-const SIGNAL_FENCE_RE = /^```(done|awaiting)[ \t]*\n([\s\S]*?)\n```[ \t]*$/gm
+const SIGNAL_FENCE_RE = /^```(done|awaiting)[ \t]*\n(?:([\s\S]*?)\n)??```[ \t]*$/gm
 // An awaiting-body hint line: `<kind>: <value>`. Kind is case-insensitive (lowercased on output); the
 // value must start with a non-space char (a bare `pr:` with nothing after is prose, not a hint).
 // THREE PLACES SPELL THE VOCABULARY and they must move together: this regex, FenceView["hints"]'s
@@ -1450,7 +1450,7 @@ export function parseSignalFence(text: string | undefined): FenceView | undefine
   let m: RegExpExecArray | null
   while ((m = SIGNAL_FENCE_RE.exec(norm)) !== null) {
     kind = m[1] as "done" | "awaiting" // last-fence-wins: keep overwriting
-    raw = m[2]
+    raw = m[2] ?? ""
     end = m.index + m[0].length
   }
   if (!kind) return undefined

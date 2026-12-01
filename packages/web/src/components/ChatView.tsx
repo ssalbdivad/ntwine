@@ -79,6 +79,7 @@ import { FocusModeButton } from "./FocusModeButton.tsx"
 import { ThreadLifecycleActions, StateButton } from "./ThreadLifecycle.tsx"
 import { Fact, FactSep, ThreadHeaderFacts } from "./ThreadHeaderFacts.tsx"
 import { ThreadTitle } from "./ThreadTitle.tsx"
+import { SyncedMachinesBar } from "./ThreadMove.tsx"
 import { ThreadStatusLine } from "./ThreadStatusLine.tsx"
 import { ThreadCheckoutToken } from "./ThreadCheckoutToken.tsx"
 import { threadLifecycleAvailability } from "../lib/threadLifecycle.ts"
@@ -243,6 +244,7 @@ export function ThreadView({ slug, onStatusApplied, onClose, virtualized = false
       ) : (
         <ThreadHeader slug={slug} onStatusApplied={onStatusApplied} onClose={onClose} />
       )}
+      <SyncedMachinesBar thread={thread} />
       {/* `@handle` mentions in the human's messages link to the threads they name (MentionLinks.tsx). A
           thread working in a worktree has its relative file links resolved there (lib/useMarkdown.ts
           CheckoutBaseContext). */}
@@ -4504,28 +4506,33 @@ export function FenceCard({ fenceKind, body, hints, wrap }: { fenceKind: FenceKi
   const watchable = fenceKind === "done" && fenceThread !== undefined && watchRefs.length > 0 && doneWatchable(fenceThread, body)
   if (fenceKind === "done") {
     const verb = doneThread && !isMobile
+    const hasContent = Boolean(html || verb || watchable)
     return (
       // NEUTRAL tone — the green splash stood out as the only saturated color in the UI (maintainer
       // 2026-07-10). The Check + "Done" label carries the meaning; no color needed.
       <TranscriptCard icon={Check} label="Done">
-        {html && <LinkedHtml className={`md-body${wrap ? ` ${QUEUE_WRAP}` : ""}`} html={html} />}
-        {/* A white "Mark as done" button, deliberately redundant with the header's check — the
-            same completion mutation, styled as the primary (light-on-dark) verb. Only shown when the
-            thread can actually take the action, and never on a phone (see `isMobile` above). */}
-        {(verb || watchable) && (
-          <CardActions>
-            {verb && (
-              <StateButton
-                thread={doneThread}
-                className={`${CARD_ACTION_RADIUS} text-[11px] ${CARD_PRIMARY_BUTTON}`}
-                iconClassName={ICON_LABEL_NUDGE}
-                onArchived={queueDismiss?.dismiss}
-                onDismissCancel={queueDismiss?.cancel}
-              />
+        {hasContent ? (
+          <>
+            {html && <LinkedHtml className={`md-body${wrap ? ` ${QUEUE_WRAP}` : ""}`} html={html} />}
+            {/* A white "Mark as done" button, deliberately redundant with the header's check — the
+                same completion mutation, styled as the primary (light-on-dark) verb. Only shown when the
+                thread can actually take the action, and never on a phone (see `isMobile` above). */}
+            {(verb || watchable) && (
+              <CardActions>
+                {verb && (
+                  <StateButton
+                    thread={doneThread}
+                    className={`${CARD_ACTION_RADIUS} text-[11px] ${CARD_PRIMARY_BUTTON}`}
+                    iconClassName={ICON_LABEL_NUDGE}
+                    onArchived={queueDismiss?.dismiss}
+                    onDismissCancel={queueDismiss?.cancel}
+                  />
+                )}
+                {watchable && <DoneWatchButtons thread={fenceThread} refs={watchRefs} onWatched={queueDismiss?.dismiss} onWatchFailed={queueDismiss?.cancel} />}
+              </CardActions>
             )}
-            {watchable && <DoneWatchButtons thread={fenceThread} refs={watchRefs} onWatched={queueDismiss?.dismiss} onWatchFailed={queueDismiss?.cancel} />}
-          </CardActions>
-        )}
+          </>
+        ) : null}
       </TranscriptCard>
     )
   }

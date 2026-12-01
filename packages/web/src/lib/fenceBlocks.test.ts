@@ -131,9 +131,16 @@ test("a signal fence QUOTED inside a code fence is prose, not a card", () => {
   assert.equal(hasFence(`${text}\n\n\`\`\`done\n- Actually landed it.\n\`\`\``), true)
 })
 
-test("an empty done body is allowed (body may be '')", () => {
-  const segs = splitFenceBlocks("```done\n\n```")
-  assert.deepEqual(segs, [{ kind: "fence", fenceKind: "done", body: "", hints: [] }])
+test("an empty done body is allowed (body may be '', zero-line or blank-line)", () => {
+  assert.deepEqual(splitFenceBlocks("```done\n\n```"), [{ kind: "fence", fenceKind: "done", body: "", hints: [] }])
+  assert.deepEqual(splitFenceBlocks("```done\n```"), [{ kind: "fence", fenceKind: "done", body: "", hints: [] }])
+  assert.deepEqual(splitFenceBlocks("```done\r\n```"), [{ kind: "fence", fenceKind: "done", body: "", hints: [] }])
+  // Lazy optional body must close at the first ``` instead of swallowing trailing prose and a later fence.
+  assert.deepEqual(splitFenceBlocks("Summary.\n\n```done\n```\n\nMore text\n```"), [
+    { kind: "prose", text: "Summary.\n\n" },
+    { kind: "fence", fenceKind: "done", body: "", hints: [] },
+    { kind: "prose", text: "\n\nMore text\n```" },
+  ])
 })
 
 // THE CLIENT'S SPLIT IS THE TAILER'S — literally the same function since 2026-08-24. The server decides

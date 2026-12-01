@@ -17,11 +17,13 @@ export type FenceSegment =
   | { kind: "fence"; fenceKind: FenceKind; body: string; hints: AwaitingHint[] }
 
 // Opening fence begins a line: ```done or ```awaiting (NO info-string — the language alone is the
-// state), a newline, then the body non-greedily to the next line that is exactly ``` (optional trailing
-// spaces). The `m` flag anchors ^/$ to line boundaries; an unterminated opener never matches, so a
-// half-written fence degrades to ordinary prose (markdown renders it as a plain code block). ```question
-// can't match the (done|awaiting) alternation, so question blocks are left entirely to questionBlocks.ts.
-const FENCE_BLOCK = /^```(done|awaiting)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm
+// state), a newline, then an optional body non-greedily to the next line that is exactly ``` (optional
+// trailing spaces). The lazy optional body lets zero-line fences (` ```done\n``` `) parse as empty
+// signal fences instead of falling through to Markdown as blank code blocks. The `m` flag anchors ^/$
+// to line boundaries; an unterminated opener never matches, so a half-written fence degrades to
+// ordinary prose (markdown renders it as a plain code block). ```question can't match the
+// (done|awaiting) alternation, so question blocks are left entirely to questionBlocks.ts.
+const FENCE_BLOCK = /^```(done|awaiting)[ \t]*\r?\n(?:([\s\S]*?)\r?\n)??```[ \t]*$/gm
 
 // Split the body of a fence into its prose (hint lines removed) and its parsed hints. `done` fences
 // carry no hints — the whole body is prose.
@@ -87,7 +89,7 @@ function splitFenceBlocksFresh(text: string): FenceSegment[] {
     const prose = text.slice(lastIndex, m.index)
     if (prose.trim()) segments.push({ kind: "prose", text: prose })
     const fenceKind = m[1] as FenceKind
-    const { body, hints } = parseFenceBody(m[2], fenceKind)
+    const { body, hints } = parseFenceBody(m[2] ?? "", fenceKind)
     segments.push({ kind: "fence", fenceKind, body, hints })
     lastIndex = m.index + m[0].length
   }
