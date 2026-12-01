@@ -744,14 +744,28 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
 
   interface Packed { git: GitPlan | undefined; exported: ReturnType<typeof exportThread> }
 
+  async function releaseAcpAndWait(
+    acp: NonNullable<AppContext["acpBridge"]>,
+    slug: string,
+    sessionId: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    const releasing = Promise.resolve(acp.releaseSession(slug, sessionId, "session-deleted")).catch(() => {})
+    await Promise.race([
+      releasing,
+      new Promise((done) => setTimeout(done, timeoutMs)),
+    ])
+    while (Date.now() < deadline && acp.isAgentAlive(slug, sessionId)) {
+      await new Promise((done) => setTimeout(done, 50))
+    }
+  }
+
   /** Stop the resting worker so nothing writes to its transcript or SQLite DB while it is copied or synced. */
   async function retireOriginDaemonForMove(ctx: AppContext, row: SessionRow): Promise<void> {
     if (row.backend === "acp") {
       if (ctx.acpBridge?.isAgentAlive(row.slug, row.session_id)) {
-        ctx.acpBridge.releaseSession(row.slug, row.session_id, "session-deleted")
-        for (let waited = 0; waited < 5_000 && ctx.acpBridge.isAgentAlive(row.slug, row.session_id); waited += 100) {
-          await new Promise((done) => setTimeout(done, 100))
-        }
+        await releaseAcpAndWait(ctx.acpBridge, row.slug, row.session_id, 5_000)
       }
     } else if (ctx.claudeBroker?.retireDaemon({ threadSlug: row.slug, sessionId: row.session_id })) {
       for (let waited = 0; waited < 5_000 && ctx.claudeBroker.isDaemonAlive(row.session_id); waited += 100) {
@@ -1816,10 +1830,7 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
     if (isThreadActive(ctx, row)) return
     if (row.backend === "acp") {
       if (ctx.acpBridge?.isAgentAlive(row.slug, row.session_id)) {
-        ctx.acpBridge.releaseSession(row.slug, row.session_id, "session-deleted")
-        for (let waited = 0; waited < 3_000 && ctx.acpBridge.isAgentAlive(row.slug, row.session_id); waited += 100) {
-          await new Promise((done) => setTimeout(done, 100))
-        }
+        await releaseAcpAndWait(ctx.acpBridge, row.slug, row.session_id, 5_000)
       }
     } else if (ctx.claudeBroker?.retireDaemon({ threadSlug: row.slug, sessionId: row.session_id })) {
       for (let waited = 0; waited < 3_000 && ctx.claudeBroker.isDaemonAlive(row.session_id); waited += 100) {
@@ -1847,11 +1858,8 @@ export function createPeerService(deps: PeerServiceDeps): PeerService {
           stopped = true
         }
         if (wasAlive) {
-          acp.releaseSession(row.slug, row.session_id, "session-deleted")
           stopped = true
-          for (let waited = 0; waited < 3_000 && acp.isAgentAlive(row.slug, row.session_id); waited += 100) {
-            await new Promise((done) => setTimeout(done, 100))
-          }
+          await releaseAcpAndWait(acp, row.slug, row.session_id, 5_000)
         }
       }
     } else if (isAppServerCodex(row)) {

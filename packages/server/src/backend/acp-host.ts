@@ -180,17 +180,31 @@ export function liveAcpDaemonSessionIds(stateDir: string): string[] {
 export async function stopAcpDaemon(stateDir: string, sessionId: string, timeoutMs = 10_000): Promise<void> {
   const record = liveAcpDaemonRecord(stateDir, sessionId)
   if (!record) return
+  const childPid = record.childPid > 0 && record.childPid !== record.daemonPid ? record.childPid : 0
+  const stillAlive = () => pidAlive(record.daemonPid) || (childPid > 0 && pidAlive(childPid))
   endDaemonTree(record.daemonPid, "SIGTERM")
-  try { unlinkSync(acpDaemonRecordPath(stateDir, sessionId)) } catch {}
-  const deadline = Date.now() + timeoutMs
-  while (pidAlive(record.daemonPid) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 25))
+  if (childPid > 0 && pidAlive(childPid)) {
+    try { process.kill(childPid, "SIGTERM") } catch {}
   }
-  if (pidAlive(record.daemonPid)) {
-    endDaemonTree(record.daemonPid, "SIGKILL")
-    while (pidAlive(record.daemonPid) && Date.now() < deadline + 2_000) {
+  const deadline = Date.now() + timeoutMs
+  try {
+    while (stillAlive() && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
+    if (stillAlive()) {
+      endDaemonTree(record.daemonPid, "SIGKILL")
+      if (childPid > 0 && pidAlive(childPid)) {
+        try { process.kill(childPid, "SIGKILL") } catch {}
+      }
+      while (stillAlive() && Date.now() < deadline + 2_000) {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }
+  } finally {
+    // Remove the record only after both the daemon and its child agent have exited, so callers
+    // checking `liveAcpDaemonRecord` / `isAgentAlive` never treat a mid-SIGTERM process (still
+    // flushing SQLite WAL) as already gone.
+    try { unlinkSync(acpDaemonRecordPath(stateDir, sessionId)) } catch {}
   }
 }
 

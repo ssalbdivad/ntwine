@@ -1,6 +1,7 @@
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import Database from "./sqlite.ts"
 import { mapPrefix, type PrefixMap } from "./transcript-relocate.ts"
@@ -144,64 +145,172 @@ const AGY_METADATA_TABLES: readonly { table: string; idCol: string }[] = [
   { table: "executor_metadata", idCol: "idx" },
 ]
 
+export type InstallAgyConversationDbInput = {
+  destPath: string
+  data: Buffer
+  maps: readonly PrefixMap[]
+  mode?: number
+}
+
+export type StagedAgyConversationDb = {
+  stagedPath: string
+  /** Atomically swap the verified, relocated database into place and remove stale WAL/SHM sidecars. */
+  commit: () => void
+  /** Remove the staging file (and any temp sidecars) if commit did not run or threw. */
+  cleanup: () => void
+}
+
+function removeSqliteSidecars(dbPath: string): void {
+  rmSync(`${dbPath}-wal`, { force: true })
+  rmSync(`${dbPath}-shm`, { force: true })
+}
+
 /**
- * Rewrite workspace/home paths and `file://` URIs inside an `agy` conversation SQLite database's
- * metadata tables so `session/load` on the destination runs in the destination's checkout.
+ * Verify that `dbPath` is a structurally sound SQLite database via `PRAGMA quick_check`.
+ * Throws when the database cannot be opened or reports any B-tree/page corruption.
  */
-export function relocateAgyConversationDb(dbPath: string, maps: readonly PrefixMap[]): void {
-  const expanded = agyPrefixMaps(maps)
-  if (!expanded.length) return
-  const rewrite = (value: string): string | undefined => {
-    const mapped = mapPrefix(value, expanded)
-    return mapped === value ? undefined : mapped
-  }
-  const db = new Database(dbPath)
+export function verifySqliteIntegrity(dbPath: string): void {
+  const db = new Database(dbPath, { readonly: true })
   try {
-    const tables = new Set(
-      db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name),
-    )
-    const update = db.transaction(() => {
-      for (const { table, idCol } of AGY_METADATA_TABLES) {
-        if (!tables.has(table)) continue
-        const rows = db.prepare<[], { id: unknown; data: Buffer | Uint8Array | null }>(`SELECT ${idCol} AS id, data FROM ${table}`).all()
-        for (const row of rows) {
-          if (!row.data) continue
-          const rewritten = rewriteProtobufStrings(Buffer.from(row.data), rewrite)
-          if (rewritten?.changed) {
-            db.prepare(`UPDATE ${table} SET data = ? WHERE ${idCol} = ?`).run(rewritten.data, row.id)
-          }
-        }
-      }
-    })
-    update.immediate()
+    db.pragma("busy_timeout = 5000")
+    const rows = db.pragma("quick_check") as Array<{ quick_check?: string }> | undefined
+    const verdicts = Array.isArray(rows)
+      ? rows.map((row) => row.quick_check).filter((value): value is string => typeof value === "string")
+      : []
+    if (verdicts.length !== 1 || verdicts[0] !== "ok") {
+      throw new Error(`SQLite integrity check failed: ${verdicts.join("; ") || "unknown error"}`)
+    }
   } finally {
     db.close()
   }
 }
 
 /**
- * Read a SQLite database file as one self-contained buffer. When a `-wal` sidecar is present, copies
- * the pair to a temp directory and checkpoints it there so the origin file is never mutated and no
- * uncheckpointed frames are lost in transit.
+ * Rewrite workspace/home paths and `file://` URIs inside an `agy` conversation SQLite database's
+ * metadata tables so `session/load` on the destination runs in the destination's checkout.
  */
-export function snapshotSqliteFile(srcPath: string): Buffer {
-  const walPath = `${srcPath}-wal`
-  if (!existsSync(walPath)) return readFileSync(srcPath)
-  const dir = mkdtempSync(join(tmpdir(), "ntwine-sqlite-snap-"))
+export function relocateAgyConversationDb(dbPath: string, maps: readonly PrefixMap[]): void {
+  const expanded = agyPrefixMaps(maps)
+  const db = new Database(dbPath)
   try {
-    const copy = join(dir, "conv.db")
-    copyFileSync(srcPath, copy)
-    copyFileSync(walPath, `${copy}-wal`)
-    const shmPath = `${srcPath}-shm`
-    if (existsSync(shmPath)) copyFileSync(shmPath, `${copy}-shm`)
-    const db = new Database(copy)
-    try {
+    db.pragma("busy_timeout = 5000")
+    if (expanded.length > 0) {
+      const rewrite = (value: string): string | undefined => {
+        const mapped = mapPrefix(value, expanded)
+        return mapped === value ? undefined : mapped
+      }
+      const tables = new Set(
+        db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name),
+      )
+      const update = db.transaction(() => {
+        for (const { table, idCol } of AGY_METADATA_TABLES) {
+          if (!tables.has(table)) continue
+          const rows = db.prepare<[], { id: unknown; data: Buffer | Uint8Array | null }>(`SELECT ${idCol} AS id, data FROM ${table}`).all()
+          for (const row of rows) {
+            if (!row.data) continue
+            const rewritten = rewriteProtobufStrings(Buffer.from(row.data), rewrite)
+            if (rewritten?.changed) {
+              db.prepare(`UPDATE ${table} SET data = ? WHERE ${idCol} = ?`).run(rewritten.data, row.id)
+            }
+          }
+        }
+      })
+      update.immediate()
+    }
+    // Leave the relocated database in DELETE journal mode so no uncheckpointed WAL sidecar lingers.
+    const modeRows = db.pragma("journal_mode") as Array<{ journal_mode?: string }> | undefined
+    const mode = Array.isArray(modeRows) ? modeRows[0]?.journal_mode?.toLowerCase() : undefined
+    if (mode === "wal") {
       db.pragma("wal_checkpoint(TRUNCATE)")
       db.pragma("journal_mode = DELETE")
-    } finally {
-      db.close()
     }
-    return readFileSync(copy)
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * Stage, integrity-check, and relocate an incoming Antigravity conversation DB in a sibling temp
+ * file before touching the live destination path. Rejects corrupt incoming databases before any
+ * local file or daemon state is disturbed; `commit()` atomically swaps the inode into place.
+ */
+export function stageAgyConversationDb(input: InstallAgyConversationDbInput): StagedAgyConversationDb {
+  const { destPath, data, maps, mode = 0o600 } = input
+  mkdirSync(dirname(destPath), { recursive: true })
+  const stagedPath = `${destPath}.ntwine-tmp-${randomUUID()}`
+  let committed = false
+  const cleanup = () => {
+    if (committed) return
+    rmSync(stagedPath, { force: true })
+    removeSqliteSidecars(stagedPath)
+  }
+  try {
+    writeFileSync(stagedPath, data, { mode: mode | 0o600 })
+    verifySqliteIntegrity(stagedPath)
+    relocateAgyConversationDb(stagedPath, maps)
+    verifySqliteIntegrity(stagedPath)
+    removeSqliteSidecars(stagedPath)
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+  return {
+    stagedPath,
+    commit: () => {
+      if (committed) return
+      removeSqliteSidecars(destPath)
+      renameSync(stagedPath, destPath)
+      committed = true
+    },
+    cleanup,
+  }
+}
+
+/** Stage, verify, relocate, and atomically install an Antigravity conversation DB at `destPath`. */
+export function installAgyConversationDb(input: InstallAgyConversationDbInput): void {
+  const staged = stageAgyConversationDb(input)
+  try {
+    staged.commit()
+  } finally {
+    staged.cleanup()
+  }
+}
+
+function isReadonlyOpenError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /readonly|read-only|unable to open database file/i.test(message)
+}
+
+function vacuumSqliteInto(srcPath: string, dstPath: string, readonly: boolean): void {
+  const db = new Database(srcPath, readonly ? { readonly: true } : undefined)
+  try {
+    db.pragma("busy_timeout = 5000")
+    db.prepare("VACUUM INTO ?").run(dstPath)
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * Read a SQLite database file as one consistent, self-contained buffer using SQLite's transactional
+ * `VACUUM INTO`. Unlike copying `.db` + `-wal` + `-shm` via `copyFileSync` (which can tear B-tree
+ * pages if a live writer checkpoints mid-copy), `VACUUM INTO` reads under SQLite's own snapshot
+ * lock without mutating the origin file or its WAL mtime, merges all WAL frames into a single
+ * DELETE-mode database, and refuses to snapshot a corrupt source database.
+ */
+export function snapshotSqliteFile(srcPath: string): Buffer {
+  const dir = mkdtempSync(join(tmpdir(), "ntwine-sqlite-snap-"))
+  try {
+    const snap = join(dir, "conv.db")
+    try {
+      vacuumSqliteInto(srcPath, snap, true)
+    } catch (error) {
+      if (!isReadonlyOpenError(error)) throw error
+      rmSync(snap, { force: true })
+      vacuumSqliteInto(srcPath, snap, false)
+    }
+    verifySqliteIntegrity(snap)
+    return readFileSync(snap)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

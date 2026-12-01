@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, relative, sep } from "node:path"
 import { randomUUID } from "node:crypto"
 import { appendMoveLog, movedAwayRefusal, ThreadSlug, threadIdentityName, type ThreadMoveStamp } from "@ntwine/shared"
-import { relocateAgyConversationDb, snapshotSqliteFile } from "./agy-relocate.ts"
+import { snapshotSqliteFile, stageAgyConversationDb, type StagedAgyConversationDb } from "./agy-relocate.ts"
 import { defaultAgyHome } from "./agy-swarm.ts"
 import { acpTranscriptPath, ACP_TRANSCRIPT_DIR } from "./backend/acp-transcript.ts"
 import { defaultCodexHome, findRolloutById } from "./backend/codex.ts"
@@ -734,47 +734,72 @@ export function importThread(target: ImportTarget, manifest: MoveManifest, files
     }
   }
 
+  // Stage, integrity-check, and relocate any incoming Antigravity SQLite DB before removing or
+  // overwriting existing files so a corrupt database is refused without damaging local state.
+  let stagedAgyDb: StagedAgyConversationDb | undefined
+  if (movable === "antigravity" && agentSessionId) {
+    const convEntry = files.find(({ file }) => file.root === "agy" && file.rel === `conversations/${agentSessionId}.db`)
+    if (convEntry) {
+      try {
+        stagedAgyDb = stageAgyConversationDb({
+          destPath: join(agyHome, convEntry.file.rel),
+          data: convEntry.data,
+          maps: agyMaps,
+          mode: convEntry.file.mode | 0o600,
+        })
+      } catch (error) {
+        return { refused: `The thread's Antigravity conversation could not be relocated (${error instanceof Error ? error.message : String(error)})` }
+      }
+    }
+  }
+
   // Files. The thread's own session dir and scratch dir are replaced whole: on a thread coming home they
   // hold the copy it left with, which the bundle supersedes.
   const scratchDir = join(target.project.dir, ".ntwine", "threads", sessionId)
-  if (movable === "claude") {
-    for (const id of transcriptIds) rmSync(join(bucketDir, id), { recursive: true, force: true })
-  } else if (movable === "antigravity" && agentSessionId) {
-    rmSync(join(agyHome, "brain", agentSessionId), { recursive: true, force: true })
-    // Remove stale WAL/SHM sidecars before replacing the conversation db so SQLite never replays old frames.
-    rmSync(join(agyHome, "conversations", `${agentSessionId}.db-wal`), { force: true })
-    rmSync(join(agyHome, "conversations", `${agentSessionId}.db-shm`), { force: true })
-  } else if (movable === "codex" && agentSessionId) {
-    const existing = findRolloutById(agentSessionId, codexHome)
-    if (existing) rmSync(existing, { force: true })
-  }
-  rmSync(scratchDir, { recursive: true, force: true })
-
   let writtenCodexRollout: string | undefined
-  let writtenAgyDb: string | undefined
-  for (const { file, data } of files) {
-    if (file.root === "claude") {
-      const text = file.rel.endsWith(".jsonl") ? relocateJsonl(data.toString("utf8"), rules)
-        : file.rel.endsWith(".json") ? relocateRecord(data.toString("utf8"), rules)
-          : undefined
-      writeFile(join(bucketDir, file.rel), text ?? data, file.mode | 0o600)
-    } else if (file.root === "acp") {
-      const text = relocateJsonl(data.toString("utf8"), rules)
-      writeFile(join(target.project.stateDir, ACP_TRANSCRIPT_DIR, file.rel), text, file.mode | 0o600)
-    } else if (file.root === "agy") {
-      const dest = join(agyHome, file.rel)
-      writeFile(dest, data, file.mode | 0o600)
-      if (file.rel === `conversations/${agentSessionId}.db`) writtenAgyDb = dest
-    } else if (file.root === "codex") {
-      const dest = join(codexHome, "sessions", file.rel)
-      writeFile(dest, relocateJsonl(data.toString("utf8"), rules), file.mode | 0o600)
-      writtenCodexRollout = dest
-    } else if (file.root === "scratch") {
-      writeFile(join(scratchDir, file.rel), data, file.mode | 0o600)
-    } else if (file.root === "attachments") {
-      const path = join(target.project.stateDir, "attachments", file.rel)
-      if (!existsSync(path)) writeFile(path, data, 0o600)
+  try {
+    if (movable === "claude") {
+      for (const id of transcriptIds) rmSync(join(bucketDir, id), { recursive: true, force: true })
+    } else if (movable === "antigravity" && agentSessionId) {
+      rmSync(join(agyHome, "brain", agentSessionId), { recursive: true, force: true })
+      // Remove stale WAL/SHM sidecars before replacing the conversation db so SQLite never replays old frames.
+      rmSync(join(agyHome, "conversations", `${agentSessionId}.db-wal`), { force: true })
+      rmSync(join(agyHome, "conversations", `${agentSessionId}.db-shm`), { force: true })
+    } else if (movable === "codex" && agentSessionId) {
+      const existing = findRolloutById(agentSessionId, codexHome)
+      if (existing) rmSync(existing, { force: true })
     }
+    rmSync(scratchDir, { recursive: true, force: true })
+
+    for (const { file, data } of files) {
+      if (file.root === "claude") {
+        const text = file.rel.endsWith(".jsonl") ? relocateJsonl(data.toString("utf8"), rules)
+          : file.rel.endsWith(".json") ? relocateRecord(data.toString("utf8"), rules)
+            : undefined
+        writeFile(join(bucketDir, file.rel), text ?? data, file.mode | 0o600)
+      } else if (file.root === "acp") {
+        const text = relocateJsonl(data.toString("utf8"), rules)
+        writeFile(join(target.project.stateDir, ACP_TRANSCRIPT_DIR, file.rel), text, file.mode | 0o600)
+      } else if (file.root === "agy") {
+        if (stagedAgyDb && file.rel === `conversations/${agentSessionId}.db`) {
+          stagedAgyDb.commit()
+        } else {
+          const dest = join(agyHome, file.rel)
+          writeFile(dest, data, file.mode | 0o600)
+        }
+      } else if (file.root === "codex") {
+        const dest = join(codexHome, "sessions", file.rel)
+        writeFile(dest, relocateJsonl(data.toString("utf8"), rules), file.mode | 0o600)
+        writtenCodexRollout = dest
+      } else if (file.root === "scratch") {
+        writeFile(join(scratchDir, file.rel), data, file.mode | 0o600)
+      } else if (file.root === "attachments") {
+        const path = join(target.project.stateDir, "attachments", file.rel)
+        if (!existsSync(path)) writeFile(path, data, 0o600)
+      }
+    }
+  } finally {
+    stagedAgyDb?.cleanup()
   }
 
   const cleanupFreshFiles = () => {
@@ -795,15 +820,6 @@ export function importThread(target: ImportTarget, manifest: MoveManifest, files
       rmSync(writtenCodexRollout, { force: true })
     }
     rmSync(scratchDir, { recursive: true, force: true })
-  }
-
-  if (writtenAgyDb) {
-    try {
-      relocateAgyConversationDb(writtenAgyDb, agyMaps)
-    } catch (error) {
-      cleanupFreshFiles()
-      return { refused: `The thread's Antigravity conversation could not be relocated (${error instanceof Error ? error.message : String(error)})` }
-    }
   }
 
   // Rows, in one transaction: the stub (if this is a thread coming home) goes, the moved rows come in.

@@ -193,3 +193,24 @@ test("acp daemon: liveAcpDaemonRecordListed tracks live, absent, and SIGTERM-kil
     await stopAcpDaemon(stateDir, SESSION)
   }
 })
+
+test("acp daemon: stopAcpDaemon waits for both daemon and child agent to exit before returning", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "acp-daemon-stop-"))
+  const attachment = await daemonAcpHost(options(stateDir))
+  const record = liveAcpDaemonRecord(stateDir, SESSION)!
+  assert.ok(record)
+  try {
+    attachment.process.kill()
+    await delay(50)
+    assert.ok(alive(record.daemonPid))
+    assert.ok(alive(record.childPid))
+
+    await stopAcpDaemon(stateDir, SESSION)
+
+    assert.equal(alive(record.daemonPid), false, "daemon process exited before stopAcpDaemon resolved")
+    assert.equal(alive(record.childPid), false, "child agent process exited before stopAcpDaemon resolved")
+    assert.equal(existsSync(acpDaemonRecordPath(stateDir, SESSION)), false, "daemon record removed after exit")
+  } finally {
+    await stopAcpDaemon(stateDir, SESSION)
+  }
+})

@@ -358,6 +358,9 @@ export class AcpBridge {
   private readonly sessions = new Map<string, LiveSession>()
   // Opens in flight, by ntwine session id. See `openOnce`.
   private readonly opening = new Map<string, ReturnType<AcpBridge["open"]>>()
+  // Teardowns in flight, by ntwine session id, so `isAgentAlive` stays true until the daemon and
+  // its child agent (e.g. `antigravity acp` flushing SQLite WAL) have actually exited.
+  private readonly stopping = new Map<string, Promise<void>>()
   private readonly unsubscribe: (() => void) | undefined
   private closed = false
   private readonly options: AcpBridgeOptions
@@ -769,9 +772,11 @@ export class AcpBridge {
 
   /** END the session's agent: cancel its turn, drop its cards, and stop the daemon holding it. This is
    *  the teardown for a thread that is dismissed, replaced or marked done — never for a restart, which
-   *  is `shutdown()`. Inert when nothing is live AND no daemon exists for the session. */
-  releaseSession(threadSlug: string, sessionId: string, reason: "session-replaced" | "session-deleted"): void {
+   *  is `shutdown()`. Inert when nothing is live AND no daemon exists for the session. Returns a promise
+   *  that resolves once the connection has closed and both the daemon and child agent have exited. */
+  releaseSession(threadSlug: string, sessionId: string, reason: "session-replaced" | "session-deleted"): Promise<void> {
     const live = this.sessions.get(sessionId)
+    let closing: Promise<void> | undefined
     if (live && live.slug === threadSlug) {
       this.sessions.delete(sessionId)
       live.queue.length = 0
@@ -779,10 +784,22 @@ export class AcpBridge {
       if (live.turn?.idleTimer) { clearTimeout(live.turn.idleTimer); live.turn.idleTimer = undefined }
       if (live.turn) live.conn.notify("session/cancel", { sessionId: live.acpSessionId })
       if (live.turn?.unsolicited) { live.turn.finish(); live.turn = undefined }
-      void live.conn.close(3_000)
+      closing = live.conn.close(3_000).catch(() => {})
     }
     void reason
-    void stopAcpDaemon(this.options.stateDir, sessionId).catch(() => {})
+    const prev = this.stopping.get(sessionId)
+    const task = (async () => {
+      if (prev) await prev
+      await Promise.all([
+        closing,
+        stopAcpDaemon(this.options.stateDir, sessionId).catch(() => {}),
+      ])
+    })()
+    this.stopping.set(sessionId, task)
+    void task.finally(() => {
+      if (this.stopping.get(sessionId) === task) this.stopping.delete(sessionId)
+    })
+    return task
   }
 
   /** Boot-time reattach: every session in `rows` whose daemon is still running is re-opened NOW, so a
@@ -817,6 +834,7 @@ export class AcpBridge {
   /** An agent process exists for the session: attached here, or held by a daemon nobody has reattached
    *  to yet. What "live" means to Mark as done and dismiss — an idle agent is still one to end. */
   isAgentAlive(threadSlug: string, sessionId: string): boolean {
+    if (this.stopping.has(sessionId)) return true
     const live = this.sessions.get(sessionId)
     if (live && live.slug === threadSlug && !live.exited && !live.conn.closed) return true
     return liveAcpDaemonRecord(this.options.stateDir, sessionId) !== null

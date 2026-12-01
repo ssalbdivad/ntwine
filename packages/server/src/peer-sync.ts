@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realp
 import { homedir } from "node:os"
 import { basename, dirname, join, relative, sep } from "node:path"
 import { ThreadSlug, threadIdentityName } from "@ntwine/shared"
-import { relocateAgyConversationDb, snapshotSqliteFile } from "./agy-relocate.ts"
+import { snapshotSqliteFile, stageAgyConversationDb, type StagedAgyConversationDb } from "./agy-relocate.ts"
 import { defaultAgyHome } from "./agy-swarm.ts"
 import { acpTranscriptPath, ACP_TRANSCRIPT_DIR } from "./backend/acp-transcript.ts"
 import { defaultCodexHome, findRolloutById } from "./backend/codex.ts"
@@ -610,7 +610,13 @@ function collectThreadFiles(input: CollectFilesInput): { files: CollectedFile[];
         // Avoid heavy WAL-checkpoint copies of a 30–100 MB conversation DB mid-turn; sync once at rest.
         partialActive = true
       } else {
+        const beforeCount = files.length
         addFile("agy", `conversations/${row.agent_session_id}.db`, convDb, { sqliteSnapshot: true })
+        if (files.length === beforeCount) {
+          // Local DB could not be snapshotted (e.g. corrupt): mark partial so this copy never
+          // advertises a complete file set over a healthy peer copy.
+          partialActive = true
+        }
       }
     }
     const annotation = join(agyHome, "annotations", `${row.agent_session_id}.pbtxt`)
@@ -1353,10 +1359,31 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
     ],
   }
 
-  // If replacing files of an existing thread (e.g. agy DB or full transcript), retire any idle daemon first.
-  const hasFileChanges = !manifest.metadataOnly && manifest.transfers.length > 0
-  if (existing && hasFileChanges && input.beforeReplaceFiles) {
-    await input.beforeReplaceFiles(existing)
+  // Stage, integrity-check, and relocate any incoming Antigravity SQLite DB BEFORE retiring a daemon
+  // or touching any destination files, so a corrupt snapshot is refused without harming local state.
+  const stagedAgyDbs = new Map<number, StagedAgyConversationDb>()
+  const cleanupStagedAgyDbs = () => {
+    for (const staged of stagedAgyDbs.values()) staged.cleanup()
+    stagedAgyDbs.clear()
+  }
+  if (!manifest.metadataOnly && agentSessionId !== undefined) {
+    try {
+      for (let i = 0; i < manifest.transfers.length; i++) {
+        const t = manifest.transfers[i]!
+        if (t.transfer !== "full" || t.root !== "agy" || t.rel !== `conversations/${agentSessionId}.db`) continue
+        const dest = destPathFor(t.root, t.rel, rootPaths)
+        if (!dest) continue
+        stagedAgyDbs.set(
+          i,
+          stageAgyConversationDb({ destPath: dest, data: files[i]!.data, maps: agyMaps, mode: t.mode | 0o600 }),
+        )
+      }
+    } catch (error) {
+      cleanupStagedAgyDbs()
+      return {
+        refused: `Synced Antigravity conversation database failed integrity check (${error instanceof Error ? error.message : String(error)})`,
+      }
+    }
   }
 
   let changedFiles = 0
@@ -1364,21 +1391,70 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
   let replacedTranscript = false
   let appendedTranscript = false
 
-  if (!manifest.metadataOnly) {
-    for (let i = 0; i < manifest.transfers.length; i++) {
-      const t = manifest.transfers[i]!
-      const data = files[i]!.data
-      const dest = destPathFor(t.root, t.rel, rootPaths)
-      if (!dest) continue
-      const isMainTranscript =
-        (t.root === "claude" && t.rel.endsWith(".jsonl") && !t.rel.includes("/")) ||
-        t.root === "acp" ||
-        t.root === "codex"
+  try {
+    // If replacing files of an existing thread (e.g. agy DB or full transcript), retire any idle daemon first.
+    const hasFileChanges = !manifest.metadataOnly && manifest.transfers.length > 0
+    if (existing && hasFileChanges && input.beforeReplaceFiles) {
+      await input.beforeReplaceFiles(existing)
+    }
 
-      if (t.transfer === "append") {
-        const relocated = relocateJsonl(data.toString("utf8"), rules)
-        appendFileSync(dest, relocated, "utf8")
+    if (!manifest.metadataOnly) {
+      for (let i = 0; i < manifest.transfers.length; i++) {
+        const t = manifest.transfers[i]!
+        const data = files[i]!.data
+        const dest = destPathFor(t.root, t.rel, rootPaths)
+        if (!dest) continue
+        const isMainTranscript =
+          (t.root === "claude" && t.rel.endsWith(".jsonl") && !t.rel.includes("/")) ||
+          t.root === "acp" ||
+          t.root === "codex"
+
+        if (t.transfer === "append") {
+          const relocated = relocateJsonl(data.toString("utf8"), rules)
+          appendFileSync(dest, relocated, "utf8")
+          preserveFileMtime(dest, t.mtimeMs ?? manifest.thread.transcriptActivityMs)
+          syncStore.recordImportedFile({
+            projectKey: project.key,
+            slug,
+            root: t.root,
+            rel: t.rel,
+            absPath: dest,
+            origin: { size: t.originSize, sha256: t.originSha256 },
+          })
+          changedFiles++
+          appendedFiles++
+          if (isMainTranscript) appendedTranscript = true
+          continue
+        }
+
+        // Full file write.
+        mkdirSync(dirname(dest), { recursive: true })
+        const stagedConvDb = stagedAgyDbs.get(i)
+        if (stagedConvDb) {
+          stagedConvDb.commit()
+        } else if (t.root === "claude") {
+          const text = t.rel.endsWith(".jsonl")
+            ? relocateJsonl(data.toString("utf8"), rules)
+            : t.rel.endsWith(".json")
+              ? relocateRecord(data.toString("utf8"), rules)
+              : undefined
+          writeFileSync(dest, text ?? data, { mode: t.mode | 0o600 })
+        } else if (t.root === "acp" || t.root === "codex") {
+          if (t.root === "codex" && agentSessionId) {
+            const old = findRolloutById(agentSessionId, codexHome)
+            if (old && old !== dest) rmSync(old, { force: true })
+          }
+          writeFileSync(dest, relocateJsonl(data.toString("utf8"), rules), { mode: t.mode | 0o600 })
+        } else if (t.root === "agy") {
+          writeFileSync(dest, data, { mode: t.mode | 0o600 })
+        } else if (t.root === "scratch") {
+          writeFileSync(dest, data, { mode: t.mode | 0o600 })
+        } else if (t.root === "attachments") {
+          if (!existsSync(dest)) writeFileSync(dest, data, { mode: 0o600 })
+        }
+
         preserveFileMtime(dest, t.mtimeMs ?? manifest.thread.transcriptActivityMs)
+        const isConvDb = t.root === "agy" && agentSessionId !== undefined && t.rel === `conversations/${agentSessionId}.db`
         syncStore.recordImportedFile({
           projectKey: project.key,
           slug,
@@ -1386,86 +1462,42 @@ export async function applyThreadSync(input: ApplyThreadSyncInput): Promise<Appl
           rel: t.rel,
           absPath: dest,
           origin: { size: t.originSize, sha256: t.originSha256 },
+          ...(isConvDb
+            ? {
+                statSample: () => sqliteStatSample(dest),
+                readBytes: () => snapshotSqliteFile(dest),
+              }
+            : {}),
         })
         changedFiles++
-        appendedFiles++
-        if (isMainTranscript) appendedTranscript = true
-        continue
+        if (isMainTranscript) replacedTranscript = true
       }
 
-      // Full file write.
-      mkdirSync(dirname(dest), { recursive: true })
-      if (t.root === "claude") {
-        const text = t.rel.endsWith(".jsonl")
-          ? relocateJsonl(data.toString("utf8"), rules)
-          : t.rel.endsWith(".json")
-            ? relocateRecord(data.toString("utf8"), rules)
-            : undefined
-        writeFileSync(dest, text ?? data, { mode: t.mode | 0o600 })
-      } else if (t.root === "acp" || t.root === "codex") {
-        if (t.root === "codex" && agentSessionId) {
-          const old = findRolloutById(agentSessionId, codexHome)
-          if (old && old !== dest) rmSync(old, { force: true })
-        }
-        writeFileSync(dest, relocateJsonl(data.toString("utf8"), rules), { mode: t.mode | 0o600 })
-      } else if (t.root === "agy") {
-        const isConvDb = agentSessionId !== undefined && t.rel === `conversations/${agentSessionId}.db`
-        if (isConvDb) {
-          rmSync(`${dest}-wal`, { force: true })
-          rmSync(`${dest}-shm`, { force: true })
-        }
-        writeFileSync(dest, data, { mode: t.mode | 0o600 })
-        if (isConvDb) {
-          relocateAgyConversationDb(dest, agyMaps)
-        }
-      } else if (t.root === "scratch") {
-        writeFileSync(dest, data, { mode: t.mode | 0o600 })
-      } else if (t.root === "attachments") {
-        if (!existsSync(dest)) writeFileSync(dest, data, { mode: 0o600 })
-      }
-
-      preserveFileMtime(dest, t.mtimeMs ?? manifest.thread.transcriptActivityMs)
-      const isConvDb = t.root === "agy" && agentSessionId !== undefined && t.rel === `conversations/${agentSessionId}.db`
-      syncStore.recordImportedFile({
-        projectKey: project.key,
-        slug,
-        root: t.root,
-        rel: t.rel,
-        absPath: dest,
-        origin: { size: t.originSize, sha256: t.originSha256 },
-        ...(isConvDb
-          ? {
-              statSample: () => sqliteStatSample(dest),
-              readBytes: () => snapshotSqliteFile(dest),
+      // Prune files removed on origin (only when full manifest is present, never during partial active sync).
+      // Never delete primary backend state (conversation DBs, transcripts, annotations, attachments).
+      if (!manifest.partialActive) {
+        const keepKeys = new Set(manifest.allFiles.map((f) => `${f.root}:${f.rel}`))
+        for (const cached of syncStore.listCachedFiles(project.key, slug)) {
+          const key = `${cached.root}:${cached.rel}`
+          if (keepKeys.has(key)) continue
+          if (isProtectedSyncFile(cached.root, cached.rel)) {
+            keepKeys.add(key)
+            continue
+          }
+          const dest = destPathFor(cached.root, cached.rel, rootPaths)
+          if (dest && existsSync(dest)) {
+            try {
+              rmSync(dest, { force: true })
+            } catch {
+              // Non-fatal cleanup.
             }
-          : {}),
-      })
-      changedFiles++
-      if (isMainTranscript) replacedTranscript = true
-    }
-
-    // Prune files removed on origin (only when full manifest is present, never during partial active sync).
-    // Never delete primary backend state (conversation DBs, transcripts, annotations, attachments).
-    if (!manifest.partialActive) {
-      const keepKeys = new Set(manifest.allFiles.map((f) => `${f.root}:${f.rel}`))
-      for (const cached of syncStore.listCachedFiles(project.key, slug)) {
-        const key = `${cached.root}:${cached.rel}`
-        if (keepKeys.has(key)) continue
-        if (isProtectedSyncFile(cached.root, cached.rel)) {
-          keepKeys.add(key)
-          continue
-        }
-        const dest = destPathFor(cached.root, cached.rel, rootPaths)
-        if (dest && existsSync(dest)) {
-          try {
-            rmSync(dest, { force: true })
-          } catch {
-            // Non-fatal cleanup.
           }
         }
+        syncStore.pruneMissingFiles(project.key, slug, keepKeys)
       }
-      syncStore.pruneMissingFiles(project.key, slug, keepKeys)
     }
+  } finally {
+    cleanupStagedAgyDbs()
   }
 
   // Upsert rows in one transaction, preserving machine-local columns on existing rows.

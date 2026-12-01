@@ -1466,4 +1466,62 @@ describe("opt-in full peer thread sync", () => {
       mac.service.setSync(desktopId, true)
     }
   })
+
+  it("never propagates a corrupt local Antigravity DB to a peer and refuses corrupt incoming DBs without harming local state", async () => {
+    const sid = "b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1"
+    const agyId = "b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2"
+    const slug = "agy-corrupt-guard"
+
+    mac.repoCtx.storage.upsertSession({
+      slug,
+      session_id: sid,
+      thread_name: threadIdentityName(slug),
+      spawned_at: "2026-12-01T09:00:00.000Z",
+      last_read_at: null,
+      unread: 0,
+      exited: 1,
+      archived: 0,
+      rested_at: "2026-12-01T09:01:00.000Z",
+      title_auto: 0,
+      title: "Corrupt DB guard",
+      state: "open",
+      meta: null,
+      seen_at: null,
+      transcript_id: null,
+    })
+    mac.repoCtx.storage.setBackend(slug, "acp")
+    mac.repoCtx.storage.setAcpAgent(slug, "antigravity")
+    mac.repoCtx.storage.setAgentSession(slug, agyId)
+
+    const macAcpPath = join(mac.repoStateDir, "acp", `${sid}.jsonl`)
+    mkdirSync(join(macAcpPath, ".."), { recursive: true })
+    writeFileSync(
+      macAcpPath,
+      `${JSON.stringify({ kind: "acp-session", at: "2026-12-01T09:00:00.000Z", acpSessionId: agyId, cwd: mac.repoDir })}\n`,
+    )
+    const macAgyDb = join(mac.agyHome, "conversations", `${agyId}.db`)
+    makeFakeAgyDb(macAgyDb, `file://${mac.repoDir}`)
+
+    const initial = await mac.service.syncNow(desktopId)
+    assert.equal(initial.state, "synced")
+    const deskAgyDb = join(desktop.agyHome, "conversations", `${agyId}.db`)
+    assert.equal(readFakeAgyWorkspaceUri(deskAgyDb), `file://${desktop.repoDir}`)
+
+    // Corrupt Mac's local DB and advance Mac's transcript: sync must not overwrite Desktop's healthy DB.
+    writeFileSync(macAgyDb, Buffer.from("SQLite format 3\0" + "C".repeat(8192)))
+    writeFileSync(
+      macAcpPath,
+      readFileSync(macAcpPath, "utf8") +
+        `${JSON.stringify({ kind: "assistant-text", at: "2026-12-01T09:02:00.000Z", text: "After corruption", final: true })}\n`,
+    )
+    mac.repoCtx.storage.setRestedAt(slug, "2026-12-01T09:02:00.000Z")
+
+    const afterCorrupt = await mac.service.syncNow(desktopId)
+    assert.equal(afterCorrupt.state, "synced")
+    assert.equal(
+      readFakeAgyWorkspaceUri(deskAgyDb),
+      `file://${desktop.repoDir}`,
+      "Desktop's healthy conversation DB must survive when Mac's copy is corrupt",
+    )
+  })
 })
