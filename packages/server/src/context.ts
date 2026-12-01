@@ -1232,9 +1232,10 @@ function createContextUnchecked(opts: ContextOptions, resources: PartialContextR
     },
     projectTerminals: () => terminalRunner.terminals().map(({ terminal }) => terminal),
     codexTurnLiveness: (slug, sessionId) => codexAppServer?.turnLiveness(slug, sessionId),
-    // Headless-stall signal for a broker row: the ownerless daemon's record. Absent bridge ⇒ default
-    // "alive" so a bridge-less server never falsely crash-cards a broker row (there are none anyway).
+    // Headless-stall signal for a broker or ACP row: the detached daemon's record. Absent bridge ⇒
+    // default "alive" so a bridge-less server never falsely crash-cards a row.
     claudeBrokerDaemonAlive: claudeBroker ? (sessionId) => claudeBroker.isDaemonAlive(sessionId) : undefined,
+    acpDaemonAlive: (sessionId) => acpBridge.isDaemonAlive(sessionId),
     claudeModels: peekClaudeModels,
   })
   resources.board = board

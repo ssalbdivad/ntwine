@@ -6,7 +6,7 @@ import { redactCredentialSyntax } from "../credential-redaction.ts"
 import { log } from "../logging.ts"
 import { acpAgentSpecs, resolveAcpAgent, type AcpAgentInput, type AcpAgentSpec, type ResolvedAcpAgent } from "./acp-agents.ts"
 import { AcpConnection, AcpConnectionClosed, AcpRemoteError, AcpRequestError, spawnAcpChild, type AcpSpawn } from "./acp-rpc.ts"
-import { daemonAcpHost, directAcpHost, liveAcpDaemonRecord, stopAcpDaemon, type AcpHost } from "./acp-host.ts"
+import { daemonAcpHost, directAcpHost, liveAcpDaemonRecord, liveAcpDaemonRecordListed, stopAcpDaemon, type AcpHost } from "./acp-host.ts"
 import { AcpTranscriptWriter, acpTranscriptPath, hasOpenAcpTurn, type AcpRecord } from "./acp-transcript.ts"
 import {
   ACP_ERROR_AUTH_REQUIRED, ACP_ERROR_INTERNAL, ACP_ERROR_METHOD_NOT_FOUND, ACP_PROTOCOL_VERSION,
@@ -820,6 +820,17 @@ export class AcpBridge {
     const live = this.sessions.get(sessionId)
     if (live && live.slug === threadSlug && !live.exited && !live.conn.closed) return true
     return liveAcpDaemonRecord(this.options.stateDir, sessionId) !== null
+  }
+
+  /** Whether this session's ACP daemon is live right now — opening, attached in this bridge, or held by
+   *  a live detached daemon on disk. The board's headless-stall signal for ACP rows (parallel to
+   *  `claudeBroker.isDaemonAlive`): uses the per-turn directory listing cache so board assembly pays
+   *  one `readdir` instead of one `ENOENT` per historical ACP row. */
+  isDaemonAlive(sessionId: string): boolean {
+    if (this.opening.has(sessionId)) return true
+    const live = this.sessions.get(sessionId)
+    if (live && !live.exited && !live.conn.closed) return true
+    return liveAcpDaemonRecordListed(this.options.stateDir, sessionId) !== null
   }
 
   turnLiveness(threadSlug: string, sessionId: string): AcpTurnLiveness | undefined {

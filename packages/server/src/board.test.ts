@@ -1451,6 +1451,61 @@ test("a broker claude thread with no transcript reads as stalled, while a codex 
   rmSync(dir, { recursive: true, force: true })
 })
 
+test("an ACP thread whose daemon died mid-turn cards as stalled instead of spinning running forever", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ntwine-board-acp-dead-"))
+  const project: Project = { dir, id: "project-acp", name: "fixture", label: "fixture", stateDir: dir, cwdSlug: "fixture" }
+  const storage = createStorage(join(dir, "ui.db"), "p")
+  storage.upsertSession(row({ slug: "monitors-off", session_id: "sess-acp-midturn", thread_name: "ntwine-monitors-off" }))
+  storage.setBackend("monitors-off", "acp")
+  storage.upsertSession(row({ slug: "quiet-acp", session_id: "sess-acp-idle", thread_name: "ntwine-quiet-acp", rested_at: T0 }))
+  storage.setBackend("quiet-acp", "acp")
+  storage.upsertSession(row({ slug: "lost-sub", session_id: "sess-acp-sub", thread_name: "ntwine-lost-sub", rested_at: T0 }))
+  storage.setBackend("lost-sub", "acp")
+  storage.upsertSession(row({ slug: "stranded-acp", session_id: "sess-acp-send", thread_name: "ntwine-stranded-acp", rested_at: T0 }))
+  storage.setBackend("stranded-acp", "acp")
+  storage.setDeliveryLedger("stranded-acp", ledger("enqueued"))
+  storage.upsertSession(row({ slug: "boot-fail-acp", session_id: "sess-acp-notr", thread_name: "ntwine-boot-fail-acp" }))
+  storage.setBackend("boot-fail-acp", "acp")
+
+  const readings: Record<string, SessionTelemetry> = {
+    "monitors-off": tele({ turn: "in-flight" }),
+    "quiet-acp": tele({ turn: "idle" }),
+    "lost-sub": tele({ turn: "idle", subAgents: [{ label: "Sub-agent", startedAt: T0, state: "running", id: "agy-subagent:abc" }] }),
+    "stranded-acp": tele({ turn: "idle", lastFence: { kind: "done", body: "done", hints: [] } }),
+    "boot-fail-acp": tele({ turn: "in-flight", noTranscript: true }),
+  }
+  const tailer = {
+    get: (slug: string) => readings[slug],
+    foreignIds: () => [], subAgent: () => undefined, forget: () => {},
+    start: () => {}, stop: () => {}, tick: () => {},
+  } satisfies Tailer
+
+  const live = createBoard(project, storage, new Bus(), tailer, "acp-live", { acpDaemonAlive: () => true })
+  const liveBySlug = new Map(live.refresh().threads.map((t) => [t.id, t] as const))
+  assert.equal(liveBySlug.get("monitors-off")!.runtime, "running", "control: live ACP daemon stays running mid-turn")
+  assert.equal(liveBySlug.get("monitors-off")!.crashed, false)
+  assert.equal(liveBySlug.get("lost-sub")!.runtime, "turn-idle", "control: live ACP daemon keeps rested sub-agent idle")
+  assert.equal(liveBySlug.get("lost-sub")!.needsYou, false)
+  assert.equal(liveBySlug.get("stranded-acp")!.needsYou, false, "control: live ACP daemon holds enqueued follow-up")
+  assert.equal(liveBySlug.get("boot-fail-acp")!.runtime, "exited", "ACP noTranscript degrades to stalled even while daemon is alive")
+
+  const dead = createBoard(project, storage, new Bus(), tailer, "acp-dead", { acpDaemonAlive: () => false })
+  const deadBySlug = new Map(dead.refresh().threads.map((t) => [t.id, t] as const))
+  assert.equal(deadBySlug.get("monitors-off")!.runtime, "exited", "dead ACP daemon mid-turn degrades from running to exited")
+  assert.equal(deadBySlug.get("monitors-off")!.crashed, true, "and cards as stalled")
+  assert.equal(deadBySlug.get("monitors-off")!.needsYou, true, "and enters Ready instead of spinning in Working forever")
+  assert.equal(deadBySlug.get("quiet-acp")!.runtime, "turn-idle", "an idle ACP thread whose daemon idled out is not a crash")
+  assert.equal(deadBySlug.get("quiet-acp")!.crashed, false)
+  assert.equal(deadBySlug.get("lost-sub")!.runtime, "exited", "dead ACP daemon holding an in-process sub-agent surfaces as stalled")
+  assert.equal(deadBySlug.get("lost-sub")!.crashed, true)
+  assert.equal(deadBySlug.get("lost-sub")!.needsYou, true)
+  assert.equal(deadBySlug.get("lost-sub")!.subAgents[0]!.state, "stale", "orphaned ACP sub-agent no longer reads running")
+  assert.equal(deadBySlug.get("stranded-acp")!.needsYou, true, "dead ACP daemon releases enqueued delivery hold so done card surfaces")
+
+  storage.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
 // ---- codex app-server stall detection (four threads spun on `running` for hours, 2026-07-22) ----
 
 test("appServerTurnStalled: only a turn nobody is driving, and only once the read-skew grace has passed", () => {
