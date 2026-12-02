@@ -23,7 +23,7 @@ const FAKE = fileURLToPath(new URL("./acp.fixtures/fake-acp-agent.mjs", import.m
 
 interface Rig { bridge: AcpBridge; stateDir: string; store: InteractionStore; status: number; diagnostics: string[] }
 
-function rig(mode = "", opts: { customCommand?: string; bypassArgs?: readonly string[]; stateDir?: string; direct?: boolean; host?: AcpHost; agentLog?: string; ntwineCli?: NtwineCli; mountsMcp?: (slug: string) => boolean; unsolicitedIdleMs?: number } = {}): Rig {
+function rig(mode = "", opts: { customCommand?: string; bypassArgs?: readonly string[]; stateDir?: string; direct?: boolean; host?: AcpHost; agentLog?: string; ntwineCli?: NtwineCli; mountsMcp?: (slug: string) => boolean; unsolicitedIdleMs?: number; loadReplayQuietMs?: number } = {}): Rig {
   const stateDir = opts.stateDir ?? mkdtempSync(join(tmpdir(), "acp-bridge-"))
   const store = createInteractionStore(new Database(":memory:"))
   const r: Rig = { stateDir, store, status: 0, diagnostics: [], bridge: undefined as unknown as AcpBridge }
@@ -41,6 +41,7 @@ function rig(mode = "", opts: { customCommand?: string; bypassArgs?: readonly st
     onDiagnostic: (d) => { if (d.kind !== "stderr") r.diagnostics.push(`${d.kind}: ${d.message}`) },
     flushMs: 20,
     ...(opts.unsolicitedIdleMs !== undefined ? { unsolicitedIdleMs: opts.unsolicitedIdleMs } : {}),
+    ...(opts.loadReplayQuietMs !== undefined ? { loadReplayQuietMs: opts.loadReplayQuietMs } : {}),
     initializeTimeoutMs: 5_000,
     // The default host forks a REAL detached daemon per session — the production transport — so every
     // test below exercises the daemon too; `direct` is the pre-daemon plain child, for the control.
@@ -281,6 +282,38 @@ test("acp-bridge: after the session is gone, a follow-up re-opens it with sessio
     const after = records(r, "s1")
     // The load's replayed history was NOT written again: the new records are exactly the follow-up turn.
     assert.deepEqual(after.slice(before).map((x) => x.kind), ["user-message", "turn-start", "reasoning", "tool-call", "tool-result", "assistant-text", "context-usage", "turn-end"])
+  } finally { await teardown(r) }
+})
+
+test("acp-bridge: session/load drains trailing history replay before starting the follow-up turn (agy acp shape)", async () => {
+  // Negative control: with drain disabled, trailing updates leak into the follow-up turn right after user-message.
+  const control = rig("late-load-replay", { loadReplayQuietMs: 0 })
+  try {
+    const info = await control.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: control.stateDir, agentId: "fake", prompt: "go", userText: "go" })
+    await untilIdle(control, "s1")
+    await control.bridge.releaseSession("t1", "s1", "session-deleted")
+    const before = records(control, "s1").length
+    await control.bridge.followUp({ threadSlug: "t1", sessionId: "s1", cwd: control.stateDir, agentId: "fake", acpSessionId: info.acpSessionId, text: "WAIT:120 follow up" })
+    await untilIdle(control, "s1")
+    const leaked = records(control, "s1").slice(before)
+    assert.ok(leaked.some((x) => x.kind === "reasoning" && (x as { text?: string }).text?.includes("stale historical thought")), "control reproduces trailing replay leaking after user-message")
+  } finally { await teardown(control) }
+
+  // Fix: default quiet drain drops every trailing replay frame (including across a model switch) before user-message.
+  const r = rig("late-load-replay")
+  try {
+    const info = await r.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "fake", prompt: "go", userText: "go" })
+    await untilIdle(r, "s1")
+    await r.bridge.releaseSession("t1", "s1", "session-deleted")
+    const before = records(r, "s1").length
+    const again = await r.bridge.followUp({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "fake", modelId: "fake/large", acpSessionId: info.acpSessionId, text: "WAIT:120 follow up" })
+    assert.equal(again.resumed, "loaded")
+    assert.equal(again.state, "delivered", "trailing replay did not open a phantom unsolicited turn that queued the follow-up")
+    await untilIdle(r, "s1")
+    const added = records(r, "s1").slice(before)
+    assert.deepEqual(added.map((x) => x.kind), ["user-message", "turn-start", "reasoning", "tool-call", "tool-result", "assistant-text", "context-usage", "turn-end"])
+    assert.ok(!added.some((x) => JSON.stringify(x).includes("stale historical")), "zero replayed history leaked into the follow-up turn")
+    assert.equal((added.at(-1) as { finalText?: string }).finalText, "PONG")
   } finally { await teardown(r) }
 })
 

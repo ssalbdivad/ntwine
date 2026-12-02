@@ -10,6 +10,7 @@
 //   ask-permission  every prompt runs one `execute` tool call gated on session/request_permission
 //   cancel-error    session/cancel makes the in-flight prompt FAIL with -32603 "aborted" (Gemini does this)
 //   no-load         advertises loadSession:false
+//   late-load-replay replies to session/load BEFORE finishing history replay (agy acp's shape)
 //   modes-config    advertises default/auto as a `mode`-category config option (agy 1.5's shape)
 //   modes-legacy    advertises default/auto as the older `modes` field, switched by session/set_mode
 //   shell           a prompt line `RUN: <command>` is run by `sh -c` in the agent's OWN environment, which
@@ -92,6 +93,20 @@ async function handle(msg) {
       // The replay: history first, the response only after it.
       notify(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "earlier prompt" } })
       notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "earlier answer" } })
+      if (mode === "late-load-replay") {
+        // Reproduce `agy acp`: answer `session/load` while historical notifications are still streaming.
+        reply({ configOptions: modelOptions("fake/small") })
+        void (async () => {
+          for (const delay of [15, 25, 25]) {
+            await sleep(delay)
+            notify(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "stale historical thought" } })
+            notify(sessionId, { sessionUpdate: "tool_call", toolCallId: `stale_call_${delay}`, title: "stale read", kind: "read", status: "completed", rawInput: { path: "old.ts" } })
+            notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "stale historical message" } })
+          }
+          notify(sessionId, { sessionUpdate: "usage_update", used: 9999, size: 200000 })
+        })()
+        return
+      }
       await sleep(10)
       reply({})
       return

@@ -73,6 +73,12 @@ export interface AcpBridgeOptions {
   /** How long an unsolicited turn (updates outside `session/prompt`, e.g. an agy subagent wake) waits
    *  with no open tools/permissions and no new updates before closing. */
   unsolicitedIdleMs?: number
+  /** How long after `session/load` returns to keep dropping trailing history-replay `session/update`
+   *  notifications until the stream falls quiet (e.g. `agy acp` answers `session/load` ~100ms in while
+   *  hundreds of historical updates are still streaming). Default 400ms; 0 disables the post-load drain. */
+  loadReplayQuietMs?: number
+  /** Hard ceiling on the post-`session/load` replay drain so a chatty agent cannot stall resume forever. */
+  loadReplayMaxMs?: number
   /** Test seam for Antigravity's data dir when checking parent `transcript.jsonl` on unsolicited turns. */
   agyHome?: string
 }
@@ -182,8 +188,13 @@ interface LiveSession {
    *  model with effort levels is set), and the values it takes. */
   effortOption?: { id: string; values: string[]; current?: string }
   writer: AcpTranscriptWriter
-  /** True while `session/load` replays history — those updates are already in the file. */
+  /** True while `session/load` replays history (and while trailing post-response replay drains) — those
+   *  updates are already in the file. */
   loading: boolean
+  /** Wall-clock ms of the newest `session/update` dropped while `loading` was true. */
+  lastLoadUpdateAt?: number
+  /** Wakes `drainLoadReplay` whenever another trailing replay update arrives so its quiet window resets. */
+  onLoadUpdate?: () => void
   turn?: Turn
   queue: QueuedFollowUp[]
   pendingPerms: Map<string, PendingPermission>
@@ -196,6 +207,8 @@ interface LiveSession {
 
 const AUTH_HINT = "The agent needs a login first. "
 const ACP_MODEL_CACHE_MS = 10 * 60_000
+const LOAD_REPLAY_QUIET_MS = 400
+const LOAD_REPLAY_MAX_MS = 15_000
 
 /** The reasoning-effort option among an agent's config options: ACP's `thought_level` category, else one
  *  literally named `effort`. Its `default` value (OpenCode's "send none") is not a level. */
@@ -504,6 +517,7 @@ export class AcpBridge {
     }
     let resumed: "loaded" | "fresh" = "fresh"
     let modeSwitch: AcpModeSwitch | undefined
+    let loadReturnedAt: number | undefined
     if (input.acpSessionId && init.agentCapabilities?.loadSession) {
       live.loading = true
       try {
@@ -512,32 +526,46 @@ export class AcpBridge {
         this.adoptModel(live, loaded.configOptions)
         modeSwitch = acpWorkerModeSwitch(loaded)
         resumed = "loaded"
+        loadReturnedAt = Date.now()
       } catch (err) {
+        live.loading = false
         if (err instanceof AcpRemoteError && err.error.code === ACP_ERROR_AUTH_REQUIRED) return fail(authError(err))
         this.diagnostic(slug, "protocol", `session/load ${input.acpSessionId} failed (${(err as Error).message}); starting a fresh session`)
-      } finally { live.loading = false }
-    }
-    if (!live.acpSessionId) {
-      try {
-        const created = AcpNewSessionResult.parse(await conn.request("session/new", { cwd, mcpServers }))
-        live.acpSessionId = created.sessionId
-        this.adoptModel(live, created.configOptions)
-        modeSwitch = acpWorkerModeSwitch(created)
-      } catch (err) {
-        if (err instanceof AcpRemoteError && err.error.code === ACP_ERROR_AUTH_REQUIRED) return fail(authError(err))
-        return fail(err instanceof Error ? new Error(`${agent.label} could not open a session: ${err.message}`) : err)
       }
     }
-    // The thread's chosen model, applied before the header so the header records what is in effect.
-    const modelProblem = await this.applyModel(live, input.modelId)
-    // A picker preset (`acpModelPreset`) is chosen FOR its model, so one the agent will not run fails the
-    // open instead of quietly running the agent's default on the operator's money.
-    if (modelProblem && acpModelPreset(acpModelSlug(agent.id, input.modelId))) return fail(new Error(modelProblem))
-    // The effort after the model: the agent's effort option, and the levels in it, belong to the model.
-    const effortProblem = await this.applyEffort(live, input.effort)
-    // When the daemon launched with `bypassArgs` (e.g. agy's `--dangerously-skip-permissions`), do NOT
-    // switch the session mode to `auto` — that would re-enable the agent's classifier over the bypass.
-    if (!bypass && modeSwitch) await this.applyWorkerMode(live, modeSwitch)
+    let modelProblem: string | undefined
+    let effortProblem: string | undefined
+    try {
+      if (!live.acpSessionId) {
+        try {
+          const created = AcpNewSessionResult.parse(await conn.request("session/new", { cwd, mcpServers }))
+          live.acpSessionId = created.sessionId
+          this.adoptModel(live, created.configOptions)
+          modeSwitch = acpWorkerModeSwitch(created)
+        } catch (err) {
+          if (err instanceof AcpRemoteError && err.error.code === ACP_ERROR_AUTH_REQUIRED) return fail(authError(err))
+          return fail(err instanceof Error ? new Error(`${agent.label} could not open a session: ${err.message}`) : err)
+        }
+      }
+      // The thread's chosen model, applied before the header so the header records what is in effect.
+      modelProblem = await this.applyModel(live, input.modelId)
+      // A picker preset (`acpModelPreset`) is chosen FOR its model, so one the agent will not run fails the
+      // open instead of quietly running the agent's default on the operator's money.
+      if (modelProblem && acpModelPreset(acpModelSlug(agent.id, input.modelId))) return fail(new Error(modelProblem))
+      // The effort after the model: the agent's effort option, and the levels in it, belong to the model.
+      effortProblem = await this.applyEffort(live, input.effort)
+      // When the daemon launched with `bypassArgs` (e.g. agy's `--dangerously-skip-permissions`), do NOT
+      // switch the session mode to `auto` — that would re-enable the agent's classifier over the bypass.
+      if (!bypass && modeSwitch) await this.applyWorkerMode(live, modeSwitch)
+      // Keep `live.loading` raised across the config RPCs and until any trailing `session/load` history
+      // replay stops streaming: `agy acp` answers `session/load` ~100ms in while hundreds/thousands of
+      // historical `session/update` frames are still pouring out, which otherwise leaked right after the
+      // next turn's `user-message` / `turn-start` (or opened a phantom unsolicited turn before it).
+      if (loadReturnedAt !== undefined) await this.drainLoadReplay(live, loadReturnedAt)
+    } finally {
+      live.loading = false
+      live.onLoadUpdate = undefined
+    }
     if (resumed === "fresh") {
       writer.append({ kind: "acp-session", at: this.now(), agent: { id: agent.id, ...(init.agentInfo?.name ? { name: init.agentInfo.name } : {}), ...(init.agentInfo?.version ? { version: init.agentInfo.version } : {}) }, acpSessionId: live.acpSessionId, cwd, ...(live.model ? { model: live.model } : {}) })
       if (input.acpSessionId) writer.append({ kind: "acp-note", at: this.now(), text: `Resumed with a fresh ${agent.label} session: the previous one (${input.acpSessionId}) could not be loaded, so the agent no longer has the earlier conversation.` })
@@ -546,6 +574,45 @@ export class AcpBridge {
     if (effortProblem) writer.append({ kind: "acp-note", at: this.now(), text: effortProblem })
     this.sessions.set(sessionId, live)
     return { live, resumed }
+  }
+
+  /** Wait until `loadReplayQuietMs` passes without another `session/update` arriving after `session/load`
+   *  resolved (bounded by `loadReplayMaxMs` and aborted immediately if the connection closes). */
+  private drainLoadReplay(live: LiveSession, loadReturnedAt: number): Promise<void> {
+    const quietMs = this.options.loadReplayQuietMs ?? LOAD_REPLAY_QUIET_MS
+    if (quietMs <= 0 || this.closed || live.exited || live.conn.closed) return Promise.resolve()
+    const maxMs = Math.max(quietMs, this.options.loadReplayMaxMs ?? LOAD_REPLAY_MAX_MS)
+    const deadline = loadReturnedAt + maxMs
+    return new Promise<void>((resolve) => {
+      let settled = false
+      let quietTimer: NodeJS.Timeout | undefined
+      let maxTimer: NodeJS.Timeout | undefined
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        if (quietTimer) clearTimeout(quietTimer)
+        if (maxTimer) clearTimeout(maxTimer)
+        live.onLoadUpdate = undefined
+        resolve()
+      }
+      const armQuiet = (): void => {
+        if (settled) return
+        if (quietTimer) clearTimeout(quietTimer)
+        const now = Date.now()
+        const since = Math.max(loadReturnedAt, live.lastLoadUpdateAt ?? loadReturnedAt)
+        const wait = Math.min(Math.max(0, quietMs - (now - since)), Math.max(0, deadline - now))
+        if (wait <= 0) { finish(); return }
+        quietTimer = setTimeout(finish, wait)
+        quietTimer.unref?.()
+      }
+      const maxWait = deadline - Date.now()
+      if (maxWait <= 0) { finish(); return }
+      maxTimer = setTimeout(finish, maxWait)
+      maxTimer.unref?.()
+      live.onLoadUpdate = armQuiet
+      void live.conn.exited.then(finish)
+      armQuiet()
+    })
   }
 
   /**
@@ -1093,7 +1160,11 @@ export class AcpBridge {
   }
 
   private handleNotification(live: LiveSession, params: unknown): void {
-    if (live.loading) return
+    if (live.loading) {
+      live.lastLoadUpdateAt = Date.now()
+      live.onLoadUpdate?.()
+      return
+    }
     const parsed = AcpSessionNotification.safeParse(params)
     if (!parsed.success) { this.diagnostic(live.slug, "protocol", "malformed session/update"); return }
     const update = parseSessionUpdate(parsed.data.update)
