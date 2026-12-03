@@ -19,14 +19,23 @@
 // FAKE_ACP_LOG, when set, receives one JSON line per inbound frame so a test can assert what the client
 // actually sent (the mcpServers it passed, the prompt text, the cwd).
 
-import { appendFileSync } from "node:fs"
+import { appendFileSync, mkdirSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { spawnSync } from "node:child_process"
 
 const mode = process.env.FAKE_ACP_MODE ?? ""
 const logPath = process.env.FAKE_ACP_LOG
+const agyHome = process.env.FAKE_AGY_HOME
 const out = (frame) => process.stdout.write(JSON.stringify(frame) + "\n")
 const notify = (sessionId, update) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+let agyStep = 0
+function appendAgyStep(sessionId, step) {
+  if (!agyHome) return
+  const p = join(agyHome, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl")
+  mkdirSync(dirname(p), { recursive: true })
+  appendFileSync(p, JSON.stringify({ step_index: agyStep++, created_at: new Date().toISOString(), ...step }) + "\n")
+}
 
 let nextOutId = 1
 const pendingOut = new Map()
@@ -118,6 +127,58 @@ async function handle(msg) {
       s.cancelled = false
       s.promptId = msg.id
       const text = (p.prompt ?? []).map((b) => b.text ?? "").join("")
+      if (mode === "background-hold") {
+        // Reproduce `agy acp`: a new `session/prompt` arriving while a prior prompt is held open by
+        // a background task immediately resolves the prior prompt with `end_turn` and runs the new
+        // turn without cancelling background work.
+        if (s.heldPromptId !== undefined) {
+          out({ jsonrpc: "2.0", id: s.heldPromptId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } })
+          s.heldPromptId = undefined
+        }
+        if (text.includes("BG_HOLD") || text.includes("BG_FINISH_")) {
+          appendAgyStep(sessionId, { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text })
+          appendAgyStep(sessionId, { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: "\"monitor.ts\"" } }] })
+          appendAgyStep(sessionId, { source: "MODEL", type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task" })
+          notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "bg_call_1", title: "monitor.ts", kind: "execute", status: "in_progress", rawInput: { CommandLine: "monitor.ts" } })
+          notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "READY" }, messageId: "bg1" })
+          notify(sessionId, { sessionUpdate: "usage_update", used: 1234, size: 200000 })
+          appendAgyStep(sessionId, { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "READY" })
+          const heldId = msg.id
+          s.heldPromptId = heldId
+          const silentMatch = /BG_FINISH_SILENT:(\d+)/.exec(text)
+          const wakeMatch = /BG_FINISH_WAKE:(\d+)/.exec(text)
+          if (silentMatch) {
+            void (async () => {
+              await sleep(Number(silentMatch[1]))
+              if (s.heldPromptId !== heldId) return
+              notify(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "bg_call_1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] })
+              s.heldPromptId = undefined
+              out({ jsonrpc: "2.0", id: heldId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } })
+            })()
+          } else if (wakeMatch) {
+            void (async () => {
+              await sleep(Number(wakeMatch[1]))
+              if (s.heldPromptId !== heldId) return
+              notify(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "bg_call_1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] })
+              appendAgyStep(sessionId, { source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: "background task finished" })
+              notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FINISHED" }, messageId: "bg2" })
+              notify(sessionId, { sessionUpdate: "usage_update", used: 1300, size: 200000 })
+              appendAgyStep(sessionId, { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "FINISHED" })
+              s.heldPromptId = undefined
+              out({ jsonrpc: "2.0", id: heldId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } })
+            })()
+          }
+          return
+        }
+        const staleMatch = /STALE_WAIT:(\d+)/.exec(text)
+        if (staleMatch) await sleep(Number(staleMatch[1]))
+        appendAgyStep(sessionId, { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text })
+        notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `REPLY:${text}` }, messageId: `m_${msg.id}` })
+        notify(sessionId, { sessionUpdate: "usage_update", used: 1400, size: 200000 })
+        appendAgyStep(sessionId, { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: `REPLY:${text}` })
+        reply({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } })
+        return
+      }
       notify(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking about " }, messageId: "m1" })
       notify(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "it" }, messageId: "m1" })
       if (mode === "shell") {

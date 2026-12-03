@@ -73,6 +73,10 @@ export interface AcpBridgeOptions {
   /** How long an unsolicited turn (updates outside `session/prompt`, e.g. an agy subagent wake) waits
    *  with no open tools/permissions and no new updates before closing. */
   unsolicitedIdleMs?: number
+  /** How long an Antigravity `session/prompt` turn waits in silence before checking its on-disk
+   *  `transcript.jsonl` for a completed reply held open only by a background task (`run_command` or
+   *  `schedule`). Default 2500ms; 0 disables background-parked turn settlement. */
+  backgroundIdleMs?: number
   /** How long after `session/load` returns to keep dropping trailing history-replay `session/update`
    *  notifications until the stream falls quiet (e.g. `agy acp` answers `session/load` ~100ms in while
    *  hundreds of historical updates are still streaming). Default 400ms; 0 disables the post-load drain. */
@@ -163,6 +167,14 @@ interface Turn {
   /** Tool call ids currently in flight during an unsolicited turn; while non-empty, idle close is held. */
   openTools?: Set<string>
   idleTimer?: NodeJS.Timeout
+  /** True once this turn has been settled locally (turn-end written, `live.turn` cleared) while its
+   *  `session/prompt` RPC is still open on the wire because `agy acp` is holding it for a background task. */
+  settled?: boolean
+  /** Byte size of Antigravity's `transcript.jsonl` when `runTurn` sent this prompt, so `isAgyTurnIdle`
+   *  never mistakes the previous turn's trailing `PLANNER_RESPONSE` for this turn finishing. */
+  startedAgyTranscriptSize?: number
+  bgIdleTimer?: NodeJS.Timeout
+  bgIdleRetries?: number
   cancelRequested: boolean
   done: Promise<void>
   finish: () => void
@@ -196,6 +208,8 @@ interface LiveSession {
   /** Wakes `drainLoadReplay` whenever another trailing replay update arrives so its quiet window resets. */
   onLoadUpdate?: () => void
   turn?: Turn
+  /** Most recent background-parked `session/prompt` turn settled locally before its wire RPC returned. */
+  parkedPromptTurn?: Turn
   queue: QueuedFollowUp[]
   pendingPerms: Map<string, PendingPermission>
   tools: Map<string, ToolMeta>
@@ -392,6 +406,7 @@ export class AcpBridge {
         const optionId = decisionId ? pending.optionByDecision.get(decisionId) : undefined
         pending.resolve(optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } })
         this.touchUnsolicitedTurn(live)
+        this.touchBackgroundIdle(live)
       }
     })
   }
@@ -490,13 +505,29 @@ export class AcpBridge {
         writer.append({ kind: "acp-note", at: this.now(), text: `${attachment.hello.droppedWhileDetached} message(s) from the agent were lost while ntwine was away; the transcript may have gaps.` })
       }
       this.sessions.set(sessionId, live)
-      const prompt = attachment.hello.outstanding.find((o) => o.method === "session/prompt")
+      const prompts = attachment.hello.outstanding.filter((o) => o.method === "session/prompt")
+      const prompt = prompts[prompts.length - 1]
+      // Any earlier superseded `session/prompt` still pending in the daemon is adopted as settled so
+      // the daemon can retire it without writing a duplicate `turn-end`.
+      for (const stale of prompts.slice(0, -1)) {
+        const settledTurn = this.newTurn(undefined)
+        settledTurn.settled = true
+        void this.awaitTurn(live, settledTurn, conn.adoptPending("session/prompt", (id) => attachment.adopt(stale.daemonId, id)))
+      }
       if (prompt) {
         const current = live
         const turn = this.newTurn(undefined)
-        current.turn = turn
-        this.options.onStatusChange?.()
-        void this.awaitTurn(current, turn, conn.adoptPending("session/prompt", (id) => attachment.adopt(prompt.daemonId, id)))
+        if (!hasOpenAcpTurn(writer.path) && this.isAgyTurnIdle(current)) {
+          // Already settled locally before restart while `agy acp` held `session/prompt` open for a
+          // background task: adopt it as parked so the daemon clears it without reopening the turn.
+          turn.settled = true
+          current.parkedPromptTurn = turn
+          void this.awaitTurn(current, turn, conn.adoptPending("session/prompt", (id) => attachment.adopt(prompt.daemonId, id)))
+        } else {
+          current.turn = turn
+          this.options.onStatusChange?.()
+          void this.awaitTurn(current, turn, conn.adoptPending("session/prompt", (id) => attachment.adopt(prompt.daemonId, id)))
+        }
       } else if (hasOpenAcpTurn(writer.path)) {
         // The daemon reports no in-flight or unadopted `session/prompt` (the agent is idle), yet the
         // transcript still has an unclosed `turn-start` — e.g. from a pre-fix daemon that dropped a
@@ -507,6 +538,7 @@ export class AcpBridge {
         this.options.onStatusChange?.()
       }
       ready()
+      if (live.turn && !live.turn.unsolicited) this.touchBackgroundIdle(live)
       return { live, resumed: "reattached" }
     }
     ready()
@@ -799,11 +831,24 @@ export class AcpBridge {
       // A reattach IS the live session — the agent never went away, only the socket did.
       resumed = opened.resumed === "reattached" ? "live" : opened.resumed
     }
+    if (live.turn && !live.turn.unsolicited && this.isAgyTurnIdle(live, live.turn)) {
+      // Antigravity finished its reply on disk (`agyTurnEnded === true`) and is only holding the
+      // prior `session/prompt` open for a background task. Settle it locally so this follow-up sends
+      // a fresh `session/prompt` right away — `agy acp` resolves the prior RPC cleanly with
+      // `end_turn` and runs the new turn without cancelling background tasks.
+      this.settleBackgroundParkedTurn(live, live.turn, false)
+    }
     if (live.turn) {
       live.queue.push({ text: input.text, ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}) })
       return { ...this.info(live), state: "queued", resumed }
     }
-    void this.runTurn(live, input.text, input.text, input.deliveryId)
+    const prior = live.queue.splice(0)
+    if (prior.length > 0) {
+      const all = [...prior, { text: input.text, ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}) }]
+      void this.runTurn(live, all.map((q) => q.text).join("\n\n"), all.map((q) => q.text), input.deliveryId)
+    } else {
+      void this.runTurn(live, input.text, input.text, input.deliveryId)
+    }
     return { ...this.info(live), state: "delivered", resumed }
   }
 
@@ -814,6 +859,7 @@ export class AcpBridge {
     const live = this.sessions.get(sessionId)
     if (!live || live.slug !== threadSlug || !live.turn) return { interrupted: false }
     if (opts?.onlyIfQueued && live.queue.length === 0) return { interrupted: false }
+    if (live.turn.bgIdleTimer) { clearTimeout(live.turn.bgIdleTimer); live.turn.bgIdleTimer = undefined }
     if (live.turn.unsolicited) {
       live.turn.cancelRequested = true
       live.conn.notify("session/cancel", { sessionId: live.acpSessionId })
@@ -849,7 +895,9 @@ export class AcpBridge {
       live.queue.length = 0
       this.retirePermissions(live, "provider-cancelled")
       if (live.turn?.idleTimer) { clearTimeout(live.turn.idleTimer); live.turn.idleTimer = undefined }
-      if (live.turn) live.conn.notify("session/cancel", { sessionId: live.acpSessionId })
+      if (live.turn?.bgIdleTimer) { clearTimeout(live.turn.bgIdleTimer); live.turn.bgIdleTimer = undefined }
+      if (live.turn || live.parkedPromptTurn) live.conn.notify("session/cancel", { sessionId: live.acpSessionId })
+      live.parkedPromptTurn = undefined
       if (live.turn?.unsolicited) { live.turn.finish(); live.turn = undefined }
       closing = live.conn.close(3_000).catch(() => {})
     }
@@ -951,6 +999,8 @@ export class AcpBridge {
     await Promise.all(all.map(async (live) => {
       live.detaching = true
       if (live.turn?.idleTimer) { clearTimeout(live.turn.idleTimer); live.turn.idleTimer = undefined }
+      if (live.turn?.bgIdleTimer) { clearTimeout(live.turn.bgIdleTimer); live.turn.bgIdleTimer = undefined }
+      live.parkedPromptTurn = undefined
       if (live.turn?.unsolicited) {
         if (live.turn.flushTimer) { clearTimeout(live.turn.flushTimer); live.turn.flushTimer = undefined }
         this.flushThought(live)
@@ -988,6 +1038,7 @@ export class AcpBridge {
 
   private async runTurn(live: LiveSession, sendText: string, recordTexts: string | readonly string[], deliveryId: string | undefined): Promise<void> {
     const turn = this.newTurn(deliveryId)
+    if (live.agent.id === "antigravity") turn.startedAgyTranscriptSize = this.agyTranscriptSize(live)
     live.turn = turn
     const texts = typeof recordTexts === "string" ? [recordTexts] : recordTexts
     for (const text of texts) live.writer.append({ kind: "user-message", at: turn.startedAt, text, synthetic: false })
@@ -1001,6 +1052,21 @@ export class AcpBridge {
   private async awaitTurn(live: LiveSession, turn: Turn, response: Promise<unknown>): Promise<void> {
     let outcome: TurnOutcome
     try { outcome = { kind: "ended", raw: await response } } catch (err) { outcome = { kind: "failed", err } }
+    if (turn.bgIdleTimer) { clearTimeout(turn.bgIdleTimer); turn.bgIdleTimer = undefined }
+    // Already settled locally while `agy acp` held `session/prompt` open for a background task: do
+    // NOT write a duplicate `turn-end` or clobber a newer `live.turn`. If a background-task wake
+    // opened an unsolicited turn and THIS parked prompt just returned `end_turn`, close that wake now.
+    if (turn.settled) {
+      const wasParked = live.parkedPromptTurn === turn
+      if (wasParked) live.parkedPromptTurn = undefined
+      if (wasParked && outcome.kind === "ended" && live.turn?.unsolicited && (live.turn.openTools?.size ?? 0) === 0 && live.pendingPerms.size === 0) {
+        try {
+          const result = AcpPromptResult.parse(outcome.raw)
+          this.closeUnsolicitedTurn(live, live.turn, result.stopReason !== "refusal" && result.stopReason !== "cancelled")
+        } catch { /* ignore malformed late response */ }
+      }
+      return
+    }
     // DETACHING, not ending: `shutdown()` closed the socket to a daemon whose agent is still running
     // this very turn. Leave the turn OPEN in the transcript — the next runtime reattaches and adopts it,
     // and its real ending is written then. Nothing else in `finally` applies either: the cards are the
@@ -1097,6 +1163,85 @@ export class AcpBridge {
     turn.flushTimer.unref?.()
   }
 
+  private agyTranscriptSize(live: LiveSession): number {
+    if (live.agent.id !== "antigravity" || !live.acpSessionId) return 0
+    try {
+      return statSync(agyTranscriptPath(this.options.agyHome ?? defaultAgyHome(), live.acpSessionId)).size
+    } catch {
+      return 0
+    }
+  }
+
+  /** True when Antigravity's on-disk `transcript.jsonl` shows the model has finished its turn
+   *  (`agyTurnEnded === true`) even though `agy acp` is still holding `session/prompt` open for a
+   *  backgrounded `run_command` or `schedule`. When `turn.startedAgyTranscriptSize` is set, requires
+   *  the file to have grown past that snapshot so the prior turn's trailing reply never reads as idle. */
+  private isAgyTurnIdle(live: LiveSession, turn?: Turn): boolean {
+    if (live.agent.id !== "antigravity" || !live.acpSessionId) return false
+    if (live.pendingPerms.size > 0) return false
+    const path = agyTranscriptPath(this.options.agyHome ?? defaultAgyHome(), live.acpSessionId)
+    try {
+      const s = statSync(path)
+      if (turn?.startedAgyTranscriptSize !== undefined && s.size <= turn.startedAgyTranscriptSize) return false
+      const summary = summarizeAgyTranscript(path, s.size)
+      return summary?.idle === true
+    } catch {
+      return false
+    }
+  }
+
+  /** Arm or reset the quiet-window check for an Antigravity `session/prompt` turn held open by a
+   *  background task. Normal turns resolve `session/prompt` in milliseconds and cancel this timer;
+   *  only a turn that stays silent after replying hits `checkBackgroundIdle`. */
+  private touchBackgroundIdle(live: LiveSession, retry = false): void {
+    const turn = live.turn
+    if (!turn || turn.unsolicited || turn.settled || live.agent.id !== "antigravity") return
+    const ms = this.options.backgroundIdleMs ?? 2_500
+    if (ms <= 0) return
+    if (!retry) turn.bgIdleRetries = 0
+    if (turn.bgIdleTimer) clearTimeout(turn.bgIdleTimer)
+    turn.bgIdleTimer = setTimeout(() => this.checkBackgroundIdle(live, turn), ms)
+    turn.bgIdleTimer.unref?.()
+  }
+
+  private checkBackgroundIdle(live: LiveSession, turn: Turn): void {
+    turn.bgIdleTimer = undefined
+    if (live.turn !== turn || turn.settled || live.exited || live.detaching) return
+    if (live.pendingPerms.size > 0) return
+    if (this.isAgyTurnIdle(live, turn)) {
+      this.settleBackgroundParkedTurn(live, turn, true)
+      return
+    }
+    // If the agent already streamed assistant text after its last tool call, allow a few bounded
+    // re-checks in case `transcript.jsonl` flushed slightly after the last ACP frame.
+    if (turn.messageText && (turn.bgIdleRetries ?? 0) < 3) {
+      turn.bgIdleRetries = (turn.bgIdleRetries ?? 0) + 1
+      this.touchBackgroundIdle(live, true)
+    }
+  }
+
+  private settleBackgroundParkedTurn(live: LiveSession, turn: Turn, drainQueue: boolean): void {
+    if (live.turn !== turn || turn.settled) return
+    if (turn.bgIdleTimer) { clearTimeout(turn.bgIdleTimer); turn.bgIdleTimer = undefined }
+    if (turn.flushTimer) { clearTimeout(turn.flushTimer); turn.flushTimer = undefined }
+    if (turn.thoughtFlushTimer) { clearTimeout(turn.thoughtFlushTimer); turn.thoughtFlushTimer = undefined }
+    this.flushThought(live)
+    const finalText = this.flushText(live, true)
+    live.writer.append({ kind: "turn-end", at: this.now(), ...(finalText !== undefined ? { finalText } : {}), successful: true })
+    turn.settled = true
+    live.parkedPromptTurn = turn
+    live.turn = undefined
+    turn.finish()
+    this.options.onStatusChange?.()
+    if (!drainQueue) return
+    const queued = live.queue.splice(0)
+    if (queued.length > 0 && !live.exited && !live.conn.closed) {
+      const sendText = queued.map((q) => q.text).join("\n\n")
+      const recordTexts = queued.map((q) => q.text)
+      void this.runTurn(live, sendText, recordTexts, queued[queued.length - 1]!.deliveryId)
+    }
+  }
+
   /** Open an unsolicited turn when an ACP agent (e.g. agy waking on a background subagent's reply)
    *  streams updates with no `session/prompt` in flight. Without this, text/thought chunks were dropped
    *  and no turn-start/turn-end bracket reached the transcript or board. */
@@ -1177,6 +1322,7 @@ export class AcpBridge {
         turn.thought += t
         this.scheduleThoughtFlush(live)
         this.touchUnsolicitedTurn(live)
+        this.touchBackgroundIdle(live)
         return
       }
       case "agent_message_chunk": {
@@ -1190,6 +1336,7 @@ export class AcpBridge {
         turn.messageText += t
         this.scheduleFlush(live)
         this.touchUnsolicitedTurn(live)
+        this.touchBackgroundIdle(live)
         return
       }
       case "tool_call": {
@@ -1205,12 +1352,19 @@ export class AcpBridge {
         } else {
           turn.openTools?.add(update.toolCallId)
           this.touchUnsolicitedTurn(live)
+          this.touchBackgroundIdle(live)
         }
         return
       }
       case "tool_call_update": {
-        const turn = this.ensureUnsolicitedTurn(live)
         let meta = live.tools.get(update.toolCallId)
+        if (!live.turn && meta?.written && (update.status === "completed" || update.status === "failed")) {
+          // A backgrounded tool from an already-settled turn finished: record its result without
+          // opening a phantom unsolicited turn. Any agent wake that follows opens its own turn.
+          this.recordToolResult(live, update)
+          return
+        }
+        const turn = this.ensureUnsolicitedTurn(live)
         if (!meta) {
           // An update-first agent (or v2): the first sighting creates the call.
           meta = { written: false }
@@ -1231,6 +1385,7 @@ export class AcpBridge {
         } else {
           turn.openTools?.add(update.toolCallId)
           this.touchUnsolicitedTurn(live)
+          this.touchBackgroundIdle(live)
         }
         return
       }
@@ -1240,6 +1395,7 @@ export class AcpBridge {
         // opencode reports `used: 0` on a cancelled turn (live 2026-09-15); a zero reading is not a
         // measurement and would drop the context dial to empty, so only a positive one is recorded.
         if (update.used > 0) live.writer.append({ kind: "context-usage", at: this.now(), tokens: update.used, window: update.size })
+        this.touchBackgroundIdle(live)
         return
       case "session_info_update":
         if (update.title) live.writer.append({ kind: "title", title: clip(update.title, 200) })
@@ -1268,6 +1424,7 @@ export class AcpBridge {
     const input = tc.rawInput && typeof tc.rawInput === "object" ? tc.rawInput as Record<string, unknown> : undefined
     live.writer.append({ kind: "tool-result", at: this.now(), id: tc.toolCallId, text: clip(toolResultText(tc), 20_000), acp: { ...(tc.status ? { kind: tc.status } : {}), ...(meta?.locations?.length ? { locations: meta.locations } : {}), ...(input && Object.keys(input).length ? { input } : {}) } })
     this.touchUnsolicitedTurn(live)
+    this.touchBackgroundIdle(live)
   }
 
   // ---- the agent asking us ------------------------------------------------------------------------

@@ -36,6 +36,7 @@ test("agyTurnEnded: a run has stopped only on a bare reply or a DONE swarm_wait"
   assert.equal(agyTurnEnded([planner(1, [{ name: "swarm_wait" }]), result(2, "ERROR")]), false)
   assert.equal(agyTurnEnded([planner(1, [{ name: "run_command" }]), result(2)]), false, "an ordinary tool batch is mid-turn")
   assert.equal(agyTurnEnded([planner(1, [], "done"), system(2, "[swarm] new board message #9")]), false, "a wake after the reply is a new turn")
+  assert.equal(agyTurnEnded([JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "ERROR", created_at: at(1), error: "HTTP 503" })]), false, "an ERROR planner response being retried is mid-turn")
   assert.equal(agyTurnEnded([planner(1, [], "done"), '{"step_index":2,"type":"PLAN']), false, "a torn final line reads mid-turn")
   assert.equal(agyTurnEnded([]), false)
 })

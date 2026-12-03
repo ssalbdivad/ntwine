@@ -23,7 +23,7 @@ const FAKE = fileURLToPath(new URL("./acp.fixtures/fake-acp-agent.mjs", import.m
 
 interface Rig { bridge: AcpBridge; stateDir: string; store: InteractionStore; status: number; diagnostics: string[] }
 
-function rig(mode = "", opts: { customCommand?: string; bypassArgs?: readonly string[]; stateDir?: string; direct?: boolean; host?: AcpHost; agentLog?: string; ntwineCli?: NtwineCli; mountsMcp?: (slug: string) => boolean; unsolicitedIdleMs?: number; loadReplayQuietMs?: number } = {}): Rig {
+function rig(mode = "", opts: { agentId?: string; customCommand?: string; bypassArgs?: readonly string[]; stateDir?: string; direct?: boolean; host?: AcpHost; agentLog?: string; agyHome?: string; ntwineCli?: NtwineCli; mountsMcp?: (slug: string) => boolean; unsolicitedIdleMs?: number; backgroundIdleMs?: number; loadReplayQuietMs?: number } = {}): Rig {
   const stateDir = opts.stateDir ?? mkdtempSync(join(tmpdir(), "acp-bridge-"))
   const store = createInteractionStore(new Database(":memory:"))
   const r: Rig = { stateDir, store, status: 0, diagnostics: [], bridge: undefined as unknown as AcpBridge }
@@ -31,9 +31,9 @@ function rig(mode = "", opts: { customCommand?: string; bypassArgs?: readonly st
     projectId: "proj-1",
     stateDir,
     interactions: store,
-    env: { ...process.env, FAKE_ACP_MODE: mode, ...(opts.agentLog ? { FAKE_ACP_LOG: opts.agentLog } : {}) },
+    env: { ...process.env, FAKE_ACP_MODE: mode, ...(opts.agentLog ? { FAKE_ACP_LOG: opts.agentLog } : {}), ...(opts.agyHome ? { FAKE_AGY_HOME: opts.agyHome } : {}) },
     // The fake is "installed" as an operator-configured agent whose command is node itself.
-    customAgents: () => [{ id: "fake", label: "Fake agent", command: opts.customCommand ?? process.execPath, args: opts.customCommand ? [] : [FAKE], ...(opts.bypassArgs ? { bypassArgs: opts.bypassArgs } : {}) }],
+    customAgents: () => [{ id: opts.agentId ?? "fake", label: "Fake agent", command: opts.customCommand ?? process.execPath, args: opts.customCommand ? [] : [FAKE], ...(opts.bypassArgs ? { bypassArgs: opts.bypassArgs } : {}) }],
     ntwineMcp: { scriptPath: "/opt/ntwine/ntwine-mcp.mjs", stateDir: "/opt/state", projectId: "proj-1" },
     ...(opts.ntwineCli ? { ntwineCli: opts.ntwineCli } : {}),
     ...(opts.mountsMcp ? { mountsMcp: opts.mountsMcp } : {}),
@@ -41,6 +41,8 @@ function rig(mode = "", opts: { customCommand?: string; bypassArgs?: readonly st
     onDiagnostic: (d) => { if (d.kind !== "stderr") r.diagnostics.push(`${d.kind}: ${d.message}`) },
     flushMs: 20,
     ...(opts.unsolicitedIdleMs !== undefined ? { unsolicitedIdleMs: opts.unsolicitedIdleMs } : {}),
+    ...(opts.backgroundIdleMs !== undefined ? { backgroundIdleMs: opts.backgroundIdleMs } : {}),
+    ...(opts.agyHome !== undefined ? { agyHome: opts.agyHome } : {}),
     ...(opts.loadReplayQuietMs !== undefined ? { loadReplayQuietMs: opts.loadReplayQuietMs } : {}),
     initializeTimeoutMs: 5_000,
     // The default host forks a REAL detached daemon per session — the production transport — so every
@@ -757,4 +759,119 @@ test("acp-bridge: unsolicited updates after session/prompt open a turn, hold it 
     assert.ok(recs.some((x) => x.kind === "tool-result" && (x as { id?: string }).id === "wake_call_1"))
     assert.equal(r.bridge.turnLiveness("t1", "s1")?.turnActive, false)
   } finally { await teardown(r) }
+})
+
+// Live bug on @release-announcement (2026-12-03): when `agy acp` backgrounds a `run_command` or
+// `schedule`, it holds `session/prompt` open after the model replies (`agyTurnEnded === true`), so
+// every Enter follow-up queued forever until Ctrl+Enter sent `session/cancel`. Sending a fresh
+// `session/prompt` resolves the prior RPC cleanly with `end_turn` without killing background tasks.
+test("acp-bridge: Antigravity turn held open by a background task settles when idle and delivers follow-ups without cancel", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "acp-bridge-"))
+  const agyHome = mkdtempSync(join(tmpdir(), "acp-agy-home-"))
+  const agentLog = join(stateDir, "agent-frames.jsonl")
+  const r = rig("background-hold", { agentId: "antigravity", stateDir, agyHome, agentLog, backgroundIdleMs: 60 })
+  try {
+    await r.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "antigravity", prompt: "BG_HOLD", userText: "BG_HOLD" })
+    await untilIdle(r, "s1", "t1", 3_000)
+
+    const afterFirst = records(r, "s1")
+    const firstEnds = afterFirst.filter((x) => x.kind === "turn-end") as Array<{ successful: boolean; finalText?: string }>
+    assert.equal(firstEnds.length, 1, "turn-end written once agy went idle even though session/prompt stayed open")
+    assert.equal(firstEnds[0]!.successful, true)
+    assert.equal(firstEnds[0]!.finalText, "READY")
+
+    const follow = await r.bridge.followUp({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "antigravity", text: "second" })
+    assert.equal(follow.state, "delivered", "Enter follow-up delivers immediately instead of hanging in the queue")
+    await untilIdle(r, "s1", "t1", 3_000)
+
+    const all = records(r, "s1")
+    assert.equal(all.filter((x) => x.kind === "turn-start").length, 2)
+    const ends = all.filter((x) => x.kind === "turn-end") as Array<{ successful: boolean; finalText?: string }>
+    assert.equal(ends.length, 2, "late response to the parked prompt must not write a duplicate turn-end")
+    assert.equal(ends[1]!.finalText, "REPLY:second")
+    const frames = readFileSync(agentLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { method?: string })
+    assert.equal(frames.filter((f) => f.method === "session/cancel").length, 0, "no session/cancel was needed")
+  } finally { await teardown(r) }
+})
+
+test("acp-bridge: followUp settles an idle background-parked Antigravity turn before backgroundIdleMs, but queues while a new turn has not yet grown the transcript", async () => {
+  const agyHome = mkdtempSync(join(tmpdir(), "acp-agy-home-"))
+  // Huge backgroundIdleMs so only followUp's synchronous check can settle Turn 1.
+  const r = rig("background-hold", { agentId: "antigravity", direct: true, agyHome, backgroundIdleMs: 60_000 })
+  try {
+    await r.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "antigravity", prompt: "BG_HOLD", userText: "BG_HOLD" })
+    // Wait until READY has been written (meaning transcript.jsonl now has Turn 1's PLANNER_RESPONSE).
+    const t0 = Date.now()
+    while (!records(r, "s1").some((x) => x.kind === "context-usage")) {
+      if (Date.now() - t0 > 3_000) throw new Error("turn 1 did not emit usage_update")
+      await new Promise((res) => setTimeout(res, 20))
+    }
+    assert.equal(r.bridge.turnLiveness("t1", "s1")?.turnActive, true, "still held before backgroundIdleMs")
+
+    // Turn 2 sleeps 250ms BEFORE writing to transcript.jsonl, so Turn 1's PLANNER_RESPONSE stays at EOF.
+    const second = await r.bridge.followUp({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "antigravity", text: "STALE_WAIT:250" })
+    assert.equal(second.state, "delivered", "followUp settled the idle background-parked turn immediately")
+
+    // Immediately send a 3rd message while Turn 2 is genuinely in flight and transcript.jsonl still ends with Turn 1's reply.
+    const third = await r.bridge.followUp({ threadSlug: "t1", sessionId: "s1", cwd: r.stateDir, agentId: "antigravity", text: "third" })
+    assert.equal(third.state, "queued", "must not mistake Turn 1's stale PLANNER_RESPONSE for Turn 2 having ended")
+
+    await untilIdle(r, "s1", "t1", 5_000)
+    const ends = records(r, "s1").filter((x) => x.kind === "turn-end") as Array<{ finalText?: string }>
+    assert.deepEqual(ends.map((e) => e.finalText), ["READY", "REPLY:STALE_WAIT:250", "REPLY:third"])
+  } finally { await teardown(r) }
+})
+
+test("acp-bridge: silent background tool completion after settlement records tool-result without a phantom turn; wake completion closes cleanly on late prompt return", async () => {
+  const agyHome1 = mkdtempSync(join(tmpdir(), "acp-agy-home-"))
+  const silent = rig("background-hold", { agentId: "antigravity", direct: true, agyHome: agyHome1, backgroundIdleMs: 50, unsolicitedIdleMs: 500 })
+  try {
+    await silent.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: silent.stateDir, agentId: "antigravity", prompt: "BG_FINISH_SILENT:150", userText: "BG_FINISH_SILENT:150" })
+    await untilIdle(silent, "s1", "t1", 3_000)
+    await new Promise((res) => setTimeout(res, 250))
+    const recs = records(silent, "s1")
+    assert.equal(recs.filter((x) => x.kind === "turn-start").length, 1, "silent completion opened no phantom turn")
+    assert.equal(recs.filter((x) => x.kind === "turn-end").length, 1)
+    assert.ok(recs.some((x) => x.kind === "tool-result" && (x as { id?: string }).id === "bg_call_1"), "background tool result was still recorded")
+  } finally { await teardown(silent) }
+
+  const agyHome2 = mkdtempSync(join(tmpdir(), "acp-agy-home-"))
+  const wake = rig("background-hold", { agentId: "antigravity", direct: true, agyHome: agyHome2, backgroundIdleMs: 50, unsolicitedIdleMs: 5_000 })
+  try {
+    await wake.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: wake.stateDir, agentId: "antigravity", prompt: "BG_FINISH_WAKE:150", userText: "BG_FINISH_WAKE:150" })
+    await untilIdle(wake, "s1", "t1", 3_000)
+    // Even with unsolicitedIdleMs=5000, the parked prompt's late `end_turn` closes the wake turn immediately.
+    const t0 = Date.now()
+    while (records(wake, "s1").filter((x) => x.kind === "turn-end").length < 2) {
+      if (Date.now() - t0 > 1_500) throw new Error("wake turn did not close on parked prompt return")
+      await new Promise((res) => setTimeout(res, 20))
+    }
+    const ends = records(wake, "s1").filter((x) => x.kind === "turn-end") as Array<{ successful: boolean; finalText?: string }>
+    assert.deepEqual(ends.map((e) => [e.successful, e.finalText]), [[true, "READY"], [true, "FINISHED"]])
+  } finally { await teardown(wake) }
+})
+
+test("acp-bridge: reattaching to a daemon whose background-parked Antigravity turn already settled does not reopen it", async () => {
+  const agyHome = mkdtempSync(join(tmpdir(), "acp-agy-home-"))
+  const a = rig("background-hold", { agentId: "antigravity", agyHome, backgroundIdleMs: 50 })
+  let b: Rig | undefined
+  try {
+    await a.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "antigravity", prompt: "BG_HOLD", userText: "BG_HOLD" })
+    await untilIdle(a, "s1", "t1", 3_000)
+    await a.bridge.shutdown()
+
+    b = rig("background-hold", { agentId: "antigravity", stateDir: a.stateDir, agyHome, backgroundIdleMs: 50 })
+    await b.bridge.warmUp([{ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "antigravity" }])
+    assert.equal(b.bridge.turnLiveness("t1", "s1")?.turnActive, false, "already-settled parked prompt stays idle after reattach")
+    assert.equal(records(b, "s1").filter((x) => x.kind === "turn-end").length, 1)
+
+    const follow = await b.bridge.followUp({ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "antigravity", text: "after-restart" })
+    assert.equal(follow.state, "delivered")
+    await untilIdle(b, "s1", "t1", 3_000)
+    const ends = records(b, "s1").filter((x) => x.kind === "turn-end") as Array<{ finalText?: string }>
+    assert.deepEqual(ends.map((e) => e.finalText), ["READY", "REPLY:after-restart"])
+  } finally {
+    await teardown(a)
+    if (b) await teardown(b)
+  }
 })

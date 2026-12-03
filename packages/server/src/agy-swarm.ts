@@ -168,7 +168,7 @@ export function agyTurnEnded(lines: readonly string[]): boolean {
     }
     if (step.type !== "PLANNER_RESPONSE") return false
     const calls = callsOf(step)
-    if (calls.length === 0) return results.length === 0
+    if (calls.length === 0) return step.status === "DONE" && results.length === 0
     const wait = calls.findIndex((c) => c?.name === "swarm_wait")
     return wait >= 0 && results.length >= calls.length && results[wait]!.status === "DONE"
   }
