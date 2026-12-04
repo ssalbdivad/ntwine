@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process"
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -209,6 +209,34 @@ function noBrowserPath(): string {
   return noBrowserDir
 }
 
+// `agy -p /usage` boots every MCP server declared in `~/.gemini/config/mcp_config.json` on startup.
+// A stdio MCP proxy such as `mcp-remote` (Slack OAuth) then opens the browser directly via
+// Windows `powershell.exe` on WSL2 or `/usr/bin/xdg-open` by absolute path — bypassing PATH stubs
+// — and survives after `agy` exits. Running the poll under an isolated HOME that symlinks only
+// agy's own auth/data dir (and `~/Library` on macOS for the login keychain) with an empty
+// `mcp_config.json` keeps `/usage` from spawning MCP servers at all.
+export function isolatedAgyHome(home = homedir(), baseDir = join(tmpdir(), "ntwine-agy-quota-home")): string {
+  const geminiDir = join(baseDir, ".gemini")
+  const configDir = join(geminiDir, "config")
+  mkdirSync(configDir, { recursive: true })
+  writeFileSync(join(configDir, "mcp_config.json"), '{"mcpServers":{}}\n')
+  const linkIfPresent = (src: string, dest: string) => {
+    if (!existsSync(src)) return
+    try {
+      if (readlinkSync(dest) === src) return
+    } catch {
+      /* missing or not a symlink */
+    }
+    rmSync(dest, { recursive: true, force: true })
+    symlinkSync(src, dest)
+  }
+  linkIfPresent(join(home, ".gemini", "antigravity-cli"), join(geminiDir, "antigravity-cli"))
+  if (process.platform === "darwin") {
+    linkIfPresent(join(home, "Library"), join(baseDir, "Library"))
+  }
+  return baseDir
+}
+
 // The poll must never update the CLI: the Homebrew cask's own wrapper sets this, a curl install does not.
 function agyEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }
@@ -216,6 +244,11 @@ function agyEnv(): NodeJS.ProcessEnv {
     env.PATH = [noBrowserPath(), process.env.PATH ?? ""].filter(Boolean).join(delimiter)
   } catch {
     /* a read-only tmpdir: the credential check above still stands */
+  }
+  try {
+    env.HOME = isolatedAgyHome()
+  } catch {
+    /* a read-only tmpdir: fall back to the real HOME */
   }
   return env
 }
@@ -226,7 +259,7 @@ let turnSpent = false
 // One short-lived `agy -p /usage`. Bounded by `timeoutMs` and total — resolves undefined on a missing
 // binary, a CLI waiting on a sign-in, an API-key sign-in (exit 2, it has no account quota), a protocol
 // change or a hang. A healthy read takes ~3s, so 15s is a hang. `detached` makes the child a process
-// group of its own, so the timeout takes down the language server agy starts along with it.
+// group of its own, so `finish` (on exit as well as timeout) takes down any grandchild agy started.
 export function queryAntigravityUsage(bin: string, timeoutMs = 15_000): Promise<ProviderQuota | undefined> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
@@ -256,16 +289,15 @@ export function queryAntigravityUsage(bin: string, timeoutMs = 15_000): Promise<
       if (settled) return
       settled = true
       clearTimeout(timer)
+      kill()
       resolve(quota)
     }
     const timer = setTimeout(() => {
-      kill()
       finish(undefined)
     }, timeoutMs)
     child.stdout?.on("data", (chunk: Buffer) => {
       out += chunk.toString("utf8")
       if (out.length > 1024 * 1024) {
-        kill()
         finish(undefined)
       }
     })

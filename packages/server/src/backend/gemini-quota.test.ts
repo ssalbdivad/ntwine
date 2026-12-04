@@ -1,10 +1,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ProviderQuota } from "@ntwine/shared"
-import { hasAgyTokenFile, parseAgyVersion, parseAntigravityUsage, parseSecretServiceSearch, readGeminiQuota, resetGeminiQuotaMemo } from "./gemini-quota.ts"
+import { hasAgyTokenFile, isolatedAgyHome, parseAgyVersion, parseAntigravityUsage, parseSecretServiceSearch, queryAntigravityUsage, readGeminiQuota, resetGeminiQuotaMemo } from "./gemini-quota.ts"
 
 // `agy -p "/usage" --output-format json`, captured from agy 1.5.11 on 2026-11-20 (descriptions trimmed).
 const CAPTURED = {
@@ -160,4 +160,57 @@ test("gemini sign-in: Linux Secret Service SearchItems matches unlocked or locke
   assert.equal(parseSecretServiceSearch("(@ao [], @ao [])\n"), false)
   assert.equal(parseSecretServiceSearch("([objectpath '/org/freedesktop/secrets/collection/login/42'], @ao [])\n"), true)
   assert.equal(parseSecretServiceSearch("(@ao [], [objectpath '/org/freedesktop/secrets/collection/login/42'])\n"), true)
+})
+
+test("gemini isolation: isolatedAgyHome writes empty mcp_config.json and symlinks antigravity-cli", () => {
+  const realHome = mkdtempSync(join(tmpdir(), "ntwine-agy-real-"))
+  const isoBase = mkdtempSync(join(tmpdir(), "ntwine-agy-iso-"))
+  try {
+    mkdirSync(join(realHome, ".gemini", "antigravity-cli"), { recursive: true })
+    mkdirSync(join(realHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(join(realHome, ".gemini", "config", "mcp_config.json"), '{"mcpServers":{"slack":{"command":"npx"}}}')
+    const dir = isolatedAgyHome(realHome, isoBase)
+    assert.equal(dir, isoBase)
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, ".gemini", "config", "mcp_config.json"), "utf8")), { mcpServers: {} })
+    assert.equal(readlinkSync(join(dir, ".gemini", "antigravity-cli")), join(realHome, ".gemini", "antigravity-cli"))
+  } finally {
+    rmSync(realHome, { recursive: true, force: true })
+    rmSync(isoBase, { recursive: true, force: true })
+  }
+})
+
+test("gemini query: reaps lingering grandchildren in its process group after normal exit", async () => {
+  if (process.platform === "win32") return
+  const dir = mkdtempSync(join(tmpdir(), "ntwine-agy-reap-"))
+  const pidFile = join(dir, "child.pid")
+  const fakeAgy = join(dir, "fake-agy")
+  try {
+    writeFileSync(
+      fakeAgy,
+      `#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > ${JSON.stringify(pidFile)}\nprintf '%s\\n' ${JSON.stringify(JSON.stringify(CAPTURED))}\n`,
+    )
+    chmodSync(fakeAgy, 0o755)
+    const q = await queryAntigravityUsage(fakeAgy, 5_000)
+    assert.equal(q?.status, "ok")
+    const childPid = Number(readFileSync(pidFile, "utf8").trim())
+    assert.ok(Number.isInteger(childPid) && childPid > 0)
+    // Wait briefly for SIGKILL delivery before checking the grandchild is gone.
+    await new Promise((r) => setTimeout(r, 100))
+    let alive = true
+    try {
+      process.kill(childPid, 0)
+    } catch {
+      alive = false
+    }
+    if (alive) {
+      try {
+        process.kill(childPid, "SIGKILL")
+      } catch {
+        /* ignore */
+      }
+    }
+    assert.equal(alive, false, "grandchild spawned by agy must not survive after /usage exits")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
