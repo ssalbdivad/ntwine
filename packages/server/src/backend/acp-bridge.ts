@@ -15,6 +15,7 @@ import {
   type AcpInitializeResult as AcpInitializeResultType, type AcpMcpServerStdio, type AcpRequestPermissionResult, type AcpToolCallUpdate,
 } from "./acp-types.ts"
 import { NTWINE_MCP, ntwineCliEnv, ntwineMcpEnv, withNtwineCliOnPath, type NtwineCli, type NtwineMcp } from "./types.ts"
+import { isolatedAgyHome } from "./gemini-quota.ts"
 import { inheritWorkerEnvironment } from "./worker-env.ts"
 import { acpModelPreset, acpModelSlug, type AcpAgentModels, type PermissionMode } from "@ntwine/shared"
 
@@ -762,6 +763,12 @@ export class AcpBridge {
     let agent: ResolvedAcpAgent
     try { agent = this.resolveAgent(agentId) } catch (err) { return empty((err as Error).message) }
     const env = inheritWorkerEnvironment(this.options.env ?? process.env)
+    // Antigravity loads `~/.gemini/config/mcp_config.json` on startup even when `session/new` passes
+    // `mcpServers: []`, so a throwaway model probe would spawn stdio MCP proxies (e.g. Slack OAuth).
+    if (agent.id === "antigravity") {
+      env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
+      try { env.HOME = isolatedAgyHome(env.HOME) } catch { /* read-only tmpdir */ }
+    }
     const spawn = this.options.spawn ?? spawnAcpChild
     let proc: ReturnType<typeof spawnAcpChild>
     try { proc = spawn({ command: agent.bin!, args: agent.args, cwd, env }) } catch (err) { return empty(`${agent.label} could not start: ${(err as Error).message}`) }
