@@ -526,6 +526,12 @@ export class AcpBridge {
           void this.awaitTurn(current, turn, conn.adoptPending("session/prompt", (id) => attachment.adopt(prompt.daemonId, id)))
         } else {
           current.turn = turn
+          if (!hasOpenAcpTurn(writer.path)) {
+            // A prior restart/disconnect closed the transcript with a stale `turn-end` while the
+            // daemon's `session/prompt` kept running. Re-open the turn bracket so the tailer sees
+            // `turn = "in-flight"` (`runtime = "running"`) instead of sticking on `turn-idle`.
+            writer.append({ kind: "turn-start", at: turn.startedAt })
+          }
           this.options.onStatusChange?.()
           void this.awaitTurn(current, turn, conn.adoptPending("session/prompt", (id) => attachment.adopt(prompt.daemonId, id)))
         }
@@ -1074,11 +1080,13 @@ export class AcpBridge {
       }
       return
     }
-    // DETACHING, not ending: `shutdown()` closed the socket to a daemon whose agent is still running
-    // this very turn. Leave the turn OPEN in the transcript — the next runtime reattaches and adopts it,
-    // and its real ending is written then. Nothing else in `finally` applies either: the cards are the
-    // daemon's to re-raise, and the queue was never the agent's.
-    if (outcome.kind === "failed" && live.detaching && outcome.err instanceof AcpConnectionClosed) {
+    // DETACHING, not ending: `shutdown()` closed the socket — OR a successor ntwine server superseded
+    // our client socket on a hot restart while the daemon and its agent kept running this very turn.
+    // Leave the turn OPEN in the transcript — the next runtime reattaches and adopts it, and its real
+    // ending is written then. Nothing else in `finally` applies either: the cards are the daemon's to
+    // re-raise, and the queue was never the agent's.
+    const daemonStillAlive = !turn.cancelRequested && liveAcpDaemonRecordListed(this.options.stateDir, live.sessionId) !== null
+    if (outcome.kind === "failed" && outcome.err instanceof AcpConnectionClosed && (live.detaching || daemonStillAlive)) {
       if (turn.flushTimer) { clearTimeout(turn.flushTimer); turn.flushTimer = undefined }
       this.flushThought(live)
       this.flushText(live, false)

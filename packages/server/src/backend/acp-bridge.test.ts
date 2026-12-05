@@ -11,7 +11,7 @@ import { buildAcpPermissionInteraction, createAcpBridge, type AcpBridge } from "
 import { daemonAcpHost, directAcpHost, liveAcpDaemonRecord, liveAcpDaemonSessionIds, stopAcpDaemon, type AcpHost } from "./acp-host.ts"
 import { spawnAcpChild } from "./acp-rpc.ts"
 import { processStartTime } from "../process-generation.ts"
-import { AcpTranscriptWriter, acpTranscriptPath, parseAcpRecord, projectAcpTranscript, type AcpRecord } from "./acp-transcript.ts"
+import { AcpTranscriptWriter, acpTranscriptPath, hasOpenAcpTurn, parseAcpRecord, projectAcpTranscript, type AcpRecord } from "./acp-transcript.ts"
 import { newTailState } from "../tailer.ts"
 import { createAcpBackend } from "./acp-transcript.ts"
 import type { NtwineCli } from "./types.ts"
@@ -870,6 +870,63 @@ test("acp-bridge: reattaching to a daemon whose background-parked Antigravity tu
     await untilIdle(b, "s1", "t1", 3_000)
     const ends = records(b, "s1").filter((x) => x.kind === "turn-end") as Array<{ finalText?: string }>
     assert.deepEqual(ends.map((e) => e.finalText), ["READY", "REPLY:after-restart"])
+  } finally {
+    await teardown(a)
+    if (b) await teardown(b)
+  }
+})
+
+test("acp-bridge: hot-restart superseding a live daemon client mid-turn writes no provider-error or premature turn-end", async () => {
+  const a = rig()
+  let b: Rig | undefined
+  try {
+    await a.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "fake", prompt: "SLOW count", userText: "SLOW count" })
+    await untilTurnActive(a, "s1")
+    await new Promise((res) => setTimeout(res, 200))
+
+    // New server generation connects to the live daemon BEFORE the old server calls shutdown().
+    b = rig("", { stateDir: a.stateDir })
+    await b.bridge.warmUp([{ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "fake" }])
+    await new Promise((res) => setTimeout(res, 150))
+
+    assert.equal(b.bridge.turnLiveness("t1", "s1")?.turnActive, true)
+    assert.equal(hasOpenAcpTurn(acpTranscriptPath(a.stateDir, "s1")), true, "transcript stays open while superseded turn runs")
+    assert.equal(records(b, "s1").filter((x) => x.kind === "provider-error").length, 0, "superseded socket must not write provider-error")
+    assert.equal(records(b, "s1").filter((x) => x.kind === "turn-end").length, 0, "superseded socket must not close the turn")
+
+    await untilIdle(b, "s1", "t1", 15_000)
+    const after = records(b, "s1")
+    assert.equal(after.filter((x) => x.kind === "provider-error").length, 0)
+    assert.deepEqual(after.filter((x) => x.kind === "turn-end").map((x) => (x as { successful?: boolean }).successful), [true])
+  } finally {
+    await teardown(a)
+    if (b) await teardown(b)
+  }
+})
+
+test("acp-bridge: reattaching to a live turn whose transcript was closed by a stale turn-end re-opens the turn bracket", async () => {
+  const a = rig()
+  let b: Rig | undefined
+  try {
+    await a.bridge.spawnDispatch({ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "fake", prompt: "SLOW count", userText: "SLOW count" })
+    await untilTurnActive(a, "s1")
+    await a.bridge.shutdown()
+
+    // Simulate a pre-fix restart that appended a bogus provider-error + turn-end before detaching.
+    const writer = new AcpTranscriptWriter(acpTranscriptPath(a.stateDir, "s1"))
+    writer.append({ kind: "provider-error", at: new Date().toISOString(), error: { message: "session/prompt: agent connection closed (exit ?)" } })
+    writer.append({ kind: "turn-end", at: new Date().toISOString(), successful: false })
+    assert.equal(hasOpenAcpTurn(writer.path), false)
+
+    b = rig("", { stateDir: a.stateDir })
+    await b.bridge.warmUp([{ threadSlug: "t1", sessionId: "s1", cwd: a.stateDir, agentId: "fake" }])
+    assert.equal(b.bridge.turnLiveness("t1", "s1")?.turnActive, true)
+    assert.equal(hasOpenAcpTurn(writer.path), true, "reattach re-opened the turn with turn-start so tailer reports running")
+
+    await untilIdle(b, "s1", "t1", 15_000)
+    const ends = records(b, "s1").filter((x) => x.kind === "turn-end") as Array<{ successful?: boolean }>
+    assert.equal(ends.length, 2)
+    assert.equal(ends[1]!.successful, true)
   } finally {
     await teardown(a)
     if (b) await teardown(b)

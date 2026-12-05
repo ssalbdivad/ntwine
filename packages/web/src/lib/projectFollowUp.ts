@@ -15,6 +15,8 @@ export type ProjectFollowUpTarget = {
 export type ProjectFollowUpOptions = {
   /** Staged answers to registered questions carried in this same turn (FollowUpInput.answers). */
   answers?: QuestionAnswer[]
+  /** Preempt the running turn before delivering (⌘/Ctrl-Enter forced send). */
+  interrupt?: boolean
 }
 
 /**
@@ -57,6 +59,7 @@ export function deliverProjectFollowUp(
             message,
             deliveryId,
             ...(answers ? { answers } : {}),
+            ...(options?.interrupt ? { interrupt: true } : {}),
             ...(forceTakeover ? { forceTakeover: true } : {}),
           },
           { signal: abort.signal },

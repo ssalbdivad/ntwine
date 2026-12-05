@@ -25,7 +25,7 @@ import { useNavigate } from "react-router"
 import { expandUserCommandDraft, heldQuestionViews, parseCardAction, parseParkWake, parseScheduledRunPrompt, questionAnswerMessage, withAnswersNote, type AccountBackend, type AwaitingHint, type ThreadView } from "@ntwine/shared"
 import { isKeptDeliveryError, projectApiBase, projectRpc } from "../api/rpc.ts"
 import { ThreadProjectScope } from "../api/threadApi.tsx"
-import { prefetchProjectTranscript } from "../hooks.ts"
+import { prefetchProjectTranscript, type TranscriptData } from "../hooks.ts"
 import { ThreadMenu, ThreadTerminalButton } from "./ThreadMenu.tsx"
 import { displayTitle, offersRetry, queueKeyAt, queueLabelAt, queueLabelWord } from "../groups.ts"
 import { ScheduleMark } from "./ScheduleMark.tsx"
@@ -33,6 +33,8 @@ import { useMentionCandidates, useOwnMention } from "../hooks/useMentionCandidat
 import { earlierProse, handoffParts, projectMarkdownScope, sameProjectAddress, squareCard, threadKey, type QueuesProject } from "../lib/allQueues.ts"
 import { draftKey, draftStore, useDraftValues } from "../lib/drafts.ts"
 import { buildMessageWithContext, type ComposerContextItem } from "../lib/composerContext.ts"
+import { canInterruptAndSend } from "../lib/composerKeyboard.ts"
+import { useDeliverQueuedNow } from "../lib/deliverQueuedNow.ts"
 import { restoreContextItems, takeContextItems, useStagedContextSources, useStagedContextTokens } from "../lib/stagedContext.ts"
 import { openLocalPath } from "../lib/local-file-links.ts"
 import { pageUnloading } from "../lib/pendingSends.ts"
@@ -835,7 +837,7 @@ function CardArticle({
       </ReactionsProvider>
 
       {!collapsed && (
-      <ThreadProjectScope projectId={project.id} projectDir={project.projectDir}>
+      <ThreadProjectScope projectId={project.id} projectDir={project.projectDir} thread={thread}>
         {/* THE DOCK (upstream 199adf2c, ported 2026-10-06): the prompt box holds to the bottom of the
             screen while any of the card is above it, so a reply never means scrolling to the card's end
             (maintainer 2026-10-01: "have the prompt box be sticky at the bottom of the queue page the same
@@ -1416,6 +1418,7 @@ type ReplyMutationInput = {
   typed: string
   staged: ComposerContextItem[]
   taken: RegisteredTake | null
+  interrupt?: boolean
 }
 
 function ReplyBox({ project, thread, onSent, onLanded, onFailed, onTerminal, fileDrop }: { project: QueuesProject; thread: ThreadView; onSent: () => void; onLanded: () => void; onFailed: () => void; onTerminal: (terminalId: string) => void; fileDrop?: SurfaceFileDrop }) {
@@ -1448,9 +1451,19 @@ function ReplyBox({ project, thread, onSent, onLanded, onFailed, onTerminal, fil
     () => () => Promise.all([fetchThreadSkills(thread.id, api), fetchUserCommands(queryClient, project.projectDir, api)]).then(([skills, commands]) => mergeSlashItems(skills, commands)),
     [thread.id, api, queryClient, project.projectDir],
   )
+  const canInterrupt = canInterruptAndSend(thread, false)
+  const { deliverNow } = useDeliverQueuedNow(thread.id)
+  const pushQueued = () => {
+    const messages = queryClient.getQueryData<TranscriptData>(
+      focusedProject(project.slug) ? ["transcript", thread.id] : ["ofProject", project.id, "transcript", thread.id, "live"],
+    )?.messages
+    if (!messages?.some((m) => m.queued)) return false
+    deliverNow()
+    return true
+  }
   const send = useMutation({
-    mutationFn: ({ outgoing, taken }: ReplyMutationInput) =>
-      deliverFollowUp(project, thread, outgoing, taken ? { answers: taken.answers } : undefined),
+    mutationFn: ({ outgoing, taken, interrupt }: ReplyMutationInput) =>
+      deliverFollowUp(project, thread, outgoing, taken || interrupt ? { ...(taken ? { answers: taken.answers } : {}), ...(interrupt ? { interrupt: true } : {}) } : undefined),
     onSuccess: (_data, { taken }) => {
       taken?.onSuccess()
       onLanded()
@@ -1477,7 +1490,7 @@ function ReplyBox({ project, thread, onSent, onLanded, onFailed, onTerminal, fil
       setError(reason)
     },
   })
-  const submit = () => {
+  const submit = (interrupt = false) => {
     const message = text.trim()
     if (!message) return
     // `/login` / `/logout` are ntwine-owned account actions for this thread's backend, invoked here and
@@ -1526,17 +1539,19 @@ function ReplyBox({ project, thread, onSent, onLanded, onFailed, onTerminal, fil
     const shown = taken ? withAnswersNote(questionAnswerMessage(taken.display), outgoing) : outgoing
     noteHeldReply(holdKey, shown, sentAt)
     onSent()
-    send.mutate({ outgoing, typed: message, staged, taken })
+    send.mutate({ outgoing, typed: message, staged, taken, ...(interrupt ? { interrupt: true } : {}) })
   }
   return (
-    <div className="min-w-0">
+    <div data-thread-composer-box="queueComposer" className="min-w-0">
       <Composer
         surface="queueComposer"
         contextTokens={contextTokens}
         contextSources={contextSources}
         value={text}
         onChange={(value) => draftStore.set(key, value)}
-        onSubmit={submit}
+        onSubmit={() => submit(false)}
+        onInterruptSubmit={canInterrupt ? () => submit(true) : undefined}
+        onPushQueued={canInterrupt ? pushQueued : undefined}
         placeholder={answering?.staged ? "Add a note to your answers…" : heldQuestionViews(thread.questions).length > 0 ? "Or reply without answering…" : "Reply to the agent…"}
         attachBase={projectApiBase(project.id)}
         fileDrop={fileDrop}

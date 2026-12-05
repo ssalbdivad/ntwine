@@ -18,8 +18,10 @@ import { useEffect, useMemo } from "react"
 import { useQuery } from "@tanstack/react-query"
 import type { ThreadView } from "@ntwine/shared"
 import { projectRpc } from "../api/rpc.ts"
+import { ThreadProjectScope } from "../api/threadApi.tsx"
 import { useTranscript, type ChatMessage, type TranscriptData } from "../hooks.ts"
-import { lastHumanTurnIndex, updateReplyIndexes } from "../lib/messagePresentation.ts"
+import { updateReplyIndexes } from "../lib/messagePresentation.ts"
+import { heldLiveTurnView } from "../lib/heldLiveTurn.ts"
 import { coalesceToolActivityMessages, historicalToolActivityMessages, liveRuntimeStartedAt, liveToolActivityRun, liveToolActivityTail, liveTurnReasoning, toolActivityLabel } from "../lib/toolActivity.ts"
 import type { QueuesProject } from "../lib/allQueues.ts"
 import type { HeldReply } from "../lib/queueHold.ts"
@@ -30,10 +32,6 @@ import { focusedProject } from "./ThreadTerminals.tsx"
 /** The drawer's fallback poll for a running thread (hooks.ts useTranscript `refetchInterval`). */
 const LIVE_POLL_MS = 1_500
 
-/** How far the transcript's stamp on a reply may run behind the sending browser's clock and still be that
- *  reply (`sent`); the text match is what settles it in the ordinary case. */
-const SENT_CLOCK_SLACK_MS = 2_000
-
 /** What both transcript sources hand the turn. `sent` is the reply this card just sent (lib/queueHold.ts
  *  noteHeldReply): until the transcript has it, the turn is that reply alone, drawn at once, with the
  *  working shimmer under it. `onTools` hears the names of the tools the turn has
@@ -43,7 +41,11 @@ type Hooks = { running: boolean; sent?: HeldReply; onTools?: (names: readonly st
 type TurnProps = Hooks & { project: QueuesProject; thread: ThreadView }
 
 export function HeldLiveTurn(props: TurnProps) {
-  return focusedProject(props.project.slug) ? <PageProjectTurn {...props} /> : <OtherProjectTurn {...props} />
+  return (
+    <ThreadProjectScope projectId={props.project.id} projectDir={props.project.projectDir} thread={props.thread}>
+      {focusedProject(props.project.slug) ? <PageProjectTurn {...props} /> : <OtherProjectTurn {...props} />}
+    </ThreadProjectScope>
+  )
 }
 
 function PageProjectTurn({ project, thread, ...hooks }: TurnProps) {
@@ -63,18 +65,10 @@ function OtherProjectTurn({ project, thread, ...hooks }: TurnProps) {
   return <Turn messages={q.data?.messages} projectDir={project.projectDir} slug={thread.id} {...hooks} />
 }
 
-function Turn({ messages, projectDir, slug, running: threadRunning, sent, onTools }: Hooks & { messages: ChatMessage[] | undefined; projectDir: string | undefined; slug: string }) {
-  // From the human's last message on — where the card's handoff opens too (server handoffOf).
-  const latest = useMemo(() => (messages ? messages.slice(lastHumanTurnIndex(messages)) : []), [messages])
-  const human = latest[0]
-  const sentSeen = sent !== undefined && human?.role === "user" &&
-    (human.text.includes(sent.text.trim()) || Date.parse(human.at ?? "") >= sent.at - SENT_CLOCK_SLACK_MS)
-  // Working from the send on, not from when the board first reads the thread as running.
-  const running = threadRunning || (sent !== undefined && !sentSeen)
-  const turn = useMemo<ChatMessage[]>(
-    () => (sent && !sentSeen ? [{ role: "user", text: sent.text, tools: [], parts: [], at: new Date(sent.at).toISOString() }] : latest),
-    [sent, sentSeen, latest],
-  )
+type TurnBodyProps = Hooks & { messages: ChatMessage[] | undefined; projectDir: string | undefined; slug: string }
+
+function Turn({ messages, projectDir, slug, running: threadRunning, sent, onTools }: TurnBodyProps) {
+  const { turn, running } = useMemo(() => heldLiveTurnView(messages, threadRunning, sent), [messages, threadRunning, sent])
   const toolNames = useMemo(() => turn.flatMap((m) => (m.role === "assistant" ? m.tools.map((tool) => tool.name) : [])), [turn])
   const toolNamesId = toolNames.join("\n")
   useEffect(() => {

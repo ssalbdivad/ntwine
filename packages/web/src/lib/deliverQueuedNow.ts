@@ -1,6 +1,7 @@
 import { useCallback, useState, useSyncExternalStore } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { subscribe } from "valtio"
-import { rpc } from "../api/rpc.ts"
+import { useScopedThread, useThreadApi, useThreadProjectId } from "../api/threadApi.tsx"
 import { showToast, store, threadBySlug } from "../store.ts"
 
 // PUSH IT THROUGH NOW.
@@ -23,18 +24,22 @@ import { showToast, store, threadBySlug } from "../store.ts"
 // actually RUNNING — with the worker at rest there is nothing to interrupt and the button would be a
 // dead click. Mirrors `canInterrupt` in ThreadComposerBox, which gates ⌘⏎ on the same two facts.
 export function useDeliverQueuedNowSupported(slug: string | null): boolean {
+  const scopedThread = useScopedThread()
   // useSyncExternalStore over a SCALAR, not useSnapshot — the same reason useUnqueueSupported does it:
   // this runs in every user bubble in the transcript, and a snapshot proxy would re-render all of them
   // on every board push.
-  return useSyncExternalStore(
+  const boardSupported = useSyncExternalStore(
     (onChange) => subscribe(store, onChange),
     () => {
-      if (!slug) return false
+      if (!slug || scopedThread) return false
       const thread = threadBySlug(store.board, slug)
       return thread?.backend !== "codex" && thread?.runtime === "running"
     },
     () => false,
   )
+  if (!slug) return false
+  if (scopedThread) return scopedThread.backend !== "codex" && scopedThread.runtime === "running"
+  return boardSupported
 }
 
 export function useDeliverQueuedNow(slug: string | null): {
@@ -42,16 +47,25 @@ export function useDeliverQueuedNow(slug: string | null): {
   releaseHeld: () => void
   pending: boolean
 } {
+  const api = useThreadApi()
+  const projectId = useThreadProjectId()
+  const scopedThread = useScopedThread()
+  const queryClient = useQueryClient()
   const [pending, setPending] = useState(false)
+
+  const refreshCardTranscript = useCallback(() => {
+    if (!slug || !projectId) return
+    void queryClient.invalidateQueries({ queryKey: ["ofProject", projectId, "transcript", slug, "live"] })
+  }, [projectId, queryClient, slug])
 
   const deliverNow = useCallback(() => {
     if (!slug || pending) return
     // Resolved at CLICK time, not render time — a thread re-dispatched under an open drawer must not
     // interrupt the session the bubble was painted for. The server enforces this too.
-    const sessionId = threadBySlug(store.board, slug)?.sessionId
+    const sessionId = (scopedThread ?? threadBySlug(store.board, slug))?.sessionId
     if (!sessionId) { showToast("This thread has no live session to interrupt"); return }
     setPending(true)
-    void rpc.deliverQueuedNow({ slug, sessionId }).then(
+    void api.deliverQueuedNow({ slug, sessionId }).then(
       (result) => {
         setPending(false)
         // Nothing optimistic here, and nothing needed: the server moves the queue's delivery-ledger
@@ -62,32 +76,34 @@ export function useDeliverQueuedNow(slug: string | null): {
         // `released`: messages ntwine was holding for the rest went to the runtime. On a runtime with
         // no interrupt that is the whole of "send now", and it is not a refusal.
         if (!result.interrupted && !result.released) showToast(result.reason ?? "That message could not be pushed through")
+        else refreshCardTranscript()
       },
       (error: unknown) => {
         setPending(false)
         showToast(`Couldn't push it through — ${(error instanceof Error ? error.message : String(error)).slice(0, 160)}`)
       },
     )
-  }, [pending, slug])
+  }, [api, pending, refreshCardTranscript, scopedThread, slug])
 
   // SEND WHAT NTWINE IS HOLDING, WITHOUT INTERRUPTING — the "Send now" under a message sent to the queue.
   // The operator stopped waiting for the rest; the message goes in as the steer it would have been.
   const releaseHeld = useCallback(() => {
     if (!slug || pending) return
-    const sessionId = threadBySlug(store.board, slug)?.sessionId
+    const sessionId = (scopedThread ?? threadBySlug(store.board, slug))?.sessionId
     if (!sessionId) { showToast("This thread has no live session to send to"); return }
     setPending(true)
-    void rpc.deliverQueuedNow({ slug, sessionId, releaseOnly: true }).then(
+    void api.deliverQueuedNow({ slug, sessionId, releaseOnly: true }).then(
       (result) => {
         setPending(false)
         if (!result.released) showToast(result.reason ?? "That message could not be sent now")
+        else refreshCardTranscript()
       },
       (error: unknown) => {
         setPending(false)
         showToast(`Couldn't send it now — ${(error instanceof Error ? error.message : String(error)).slice(0, 160)}`)
       },
     )
-  }, [pending, slug])
+  }, [api, pending, refreshCardTranscript, scopedThread, slug])
 
   return { deliverNow, releaseHeld, pending }
 }

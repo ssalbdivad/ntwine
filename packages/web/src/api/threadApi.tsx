@@ -1,4 +1,5 @@
 import { createContext, useContext, type ReactNode } from "react"
+import type { ThreadView } from "@ntwine/shared"
 import { useProjectDir } from "../lib/drafts.ts"
 import { projectApiBase, projectRpc, rpc, type Api } from "./rpc.ts"
 import { apiBase } from "../lib/base-path.ts"
@@ -20,12 +21,20 @@ interface ThreadScope {
   api: Api
   projectId: string
   projectDir: string | undefined
+  thread?: ThreadView
+}
+
+type ThreadProjectScopeProps = {
+  projectId: string
+  projectDir: string | undefined
+  thread?: ThreadView
+  children: ReactNode
 }
 
 const ThreadScopeContext = createContext<ThreadScope | null>(null)
 
-export function ThreadProjectScope({ projectId, projectDir, children }: { projectId: string; projectDir: string | undefined; children: ReactNode }) {
-  return <ThreadScopeContext.Provider value={{ api: projectRpc(projectId), projectId, projectDir }}>{children}</ThreadScopeContext.Provider>
+export function ThreadProjectScope({ projectId, projectDir, thread, children }: ThreadProjectScopeProps) {
+  return <ThreadScopeContext.Provider value={{ api: projectRpc(projectId), projectId, projectDir, thread }}>{children}</ThreadScopeContext.Provider>
 }
 
 /**
@@ -54,6 +63,11 @@ export function useThreadProjectId(): string | undefined {
 export function useThreadApiBase(): string {
   const scope = useContext(ThreadScopeContext)
   return scope ? projectApiBase(scope.projectId) : apiBase()
+}
+
+/** The scoped thread view when rendered inside a cross-project card, or undefined on the page's board. */
+export function useScopedThread(): ThreadView | undefined {
+  return useContext(ThreadScopeContext)?.thread
 }
 
 /**

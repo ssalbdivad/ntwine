@@ -132,11 +132,12 @@ function main(): void {
   }
 
   const cleanup = (): void => {
-    try { client?.destroy() } catch {}
-    // Both paths are DERIVED from (stateDir, sessionId), so a successor daemon owns the very same record
-    // and socket names. Only ever remove what is still ours.
+    // Unlink the record BEFORE destroying the client socket: a bridge whose socket drops while its
+    // daemon record is still live knows the daemon survived (e.g. superseded by a new ntwine server
+    // during hot restart) and detaches cleanly without writing a bogus provider-error / turn-end.
     const owner = recordOwner()
     if (owner === process.pid) { try { unlinkSync(config.recordPath) } catch {} }
+    try { client?.destroy() } catch {}
     if (published && owner !== null && owner !== process.pid) return
     // The socket is checked by inode too: the record is ABSENT exactly while a host forks a successor
     // (forkDaemon unlinks it first), and "no owner" is not "mine". Never `server.close()` here either —

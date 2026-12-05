@@ -2,10 +2,10 @@ import { useCallback, useState, useSyncExternalStore } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { subscribe } from "valtio"
 import type { Backend } from "@ntwine/shared"
-import { rpc } from "../api/rpc.ts"
+import { useScopedThread, useThreadApi, useThreadProjectDir, useThreadProjectId } from "../api/threadApi.tsx"
 import { removeQueuedMessage } from "../hooks.ts"
 import { showToast, store, threadBySlug } from "../store.ts"
-import { draftKey, mergeIntoDraft, useProjectDir } from "./drafts.ts"
+import { draftKey, mergeIntoDraft } from "./drafts.ts"
 
 // TAKING A SENT MESSAGE BACK.
 //
@@ -28,14 +28,18 @@ import { draftKey, mergeIntoDraft, useProjectDir } from "./drafts.ts"
 // distinguishes it from a broker row on the client, so that one refusal is surfaced as the server's
 // reason rather than predicted here.)
 export function useUnqueueSupported(slug: string | null): boolean {
+  const scopedThread = useScopedThread()
   // useSyncExternalStore over a SCALAR rather than useSnapshot: this runs in every user bubble in the
   // transcript, and a snapshot proxy would re-render all of them on every board push (the threads array
   // is replaced wholesale each time). A scalar getSnapshot re-renders only when the answer changes.
-  return useSyncExternalStore(
+  const boardSupported = useSyncExternalStore(
     (onChange) => subscribe(store, onChange),
-    () => (slug ? backendOf(slug) !== "codex" : false),
+    () => (slug && !scopedThread ? backendOf(slug) !== "codex" : false),
     () => false,
   )
+  if (!slug) return false
+  if (scopedThread) return scopedThread.backend !== "codex"
+  return boardSupported
 }
 
 function backendOf(slug: string): Backend | undefined {
@@ -82,7 +86,10 @@ export function useUnqueueFollowUp(slug: string | null): {
   pending: boolean
 } {
   const queryClient = useQueryClient()
-  const projectDir = useProjectDir()
+  const api = useThreadApi()
+  const projectId = useThreadProjectId()
+  const projectDir = useThreadProjectDir()
+  const scopedThread = useScopedThread()
   const [pending, setPending] = useState(false)
 
   const unqueue = useCallback((input: UnqueueInput) => {
@@ -90,10 +97,10 @@ export function useUnqueueFollowUp(slug: string | null): {
     // Resolved at CLICK time, not render time: a thread re-dispatched under an open drawer must not
     // unqueue against the session the bubble was painted for. The server enforces this too — this only
     // keeps the request from being made with a knowingly stale id.
-    const sessionId = threadBySlug(store.board, slug)?.sessionId
+    const sessionId = (scopedThread ?? threadBySlug(store.board, slug))?.sessionId
     if (!sessionId) { showToast("This thread has no live session to unqueue from"); return }
     setPending(true)
-    void rpc.unqueueFollowUp({ slug, sessionId, deliveryId: input.deliveryId }).then(
+    void api.unqueueFollowUp({ slug, sessionId, deliveryId: input.deliveryId }).then(
       (result) => {
         setPending(false)
         if (!result.unqueued) { showToast(result.reason ?? "That message could not be taken back"); return }
@@ -101,6 +108,7 @@ export function useUnqueueFollowUp(slug: string | null): {
         // this send; drop the copy already in the cache so the retraction is instant rather than
         // waiting on that round trip.
         removeQueuedMessage(queryClient, slug, input.rawText, input.deliveryId)
+        if (projectId) void queryClient.invalidateQueries({ queryKey: ["ofProject", projectId, "transcript", slug, "live"] })
         restoreDraft(projectDir, slug, sessionId, input.text)
         focusComposerNear(input.from)
       },
@@ -109,7 +117,7 @@ export function useUnqueueFollowUp(slug: string | null): {
         showToast(`Couldn't unqueue — ${(error instanceof Error ? error.message : String(error)).slice(0, 160)}`)
       },
     )
-  }, [pending, projectDir, queryClient, slug])
+  }, [api, pending, projectDir, projectId, queryClient, scopedThread, slug])
 
   return { unqueue, pending }
 }
